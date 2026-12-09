@@ -1,4 +1,42 @@
+import { getBackendUrl } from './api'
+
 const STORAGE_KEY_HISTORY = 'geolocate_history_v1'
+
+function getHistoryEndpointCandidates(suffix = '') {
+  const baseUrl = getBackendUrl().replace(/\/api\/analyze\/?$/, '')
+  const candidates = [
+    `/api/history${suffix}`,
+    `${baseUrl}/api/history${suffix}`,
+    `http://127.0.0.1:5000/api/history${suffix}`,
+    `http://localhost:5000/api/history${suffix}`
+  ]
+  return [...new Set(candidates)]
+}
+
+async function requestHistoryApi(suffix = '', options = {}) {
+  const urls = getHistoryEndpointCandidates(suffix)
+  for (const targetUrl of urls) {
+    try {
+      const controller = new AbortController()
+      const timeoutId = setTimeout(() => controller.abort(), 6000)
+      const resp = await fetch(targetUrl, {
+        ...options,
+        signal: controller.signal
+      })
+      clearTimeout(timeoutId)
+      const data = await resp.json().catch(() => ({}))
+      if (resp.ok && data.success) {
+        return { ok: true, data }
+      }
+      if (resp.status >= 400 && resp.status < 500) {
+        return { ok: false, data }
+      }
+    } catch (err) {
+      // Try next endpoint candidate
+    }
+  }
+  return { ok: false }
+}
 
 /**
  * Generate a persistent, compact Base64 thumbnail data URL from an image File or Blob.
@@ -63,45 +101,86 @@ export function getAnalysisHistory() {
 }
 
 export function saveAnalysisToHistory(item) {
-  try {
-    const history = getAnalysisHistory()
-    // Prepend new item
-    const newItem = {
-      id: item.id || `geo_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-      timestamp: item.timestamp || new Date().toISOString(),
-      imageName: item.imageName,
-      imageSize: item.imageSize,
-      imagePreview: item.imagePreview, // Persistent base64 data URL
-      locationName: item.locationName,
-      region: item.region,
-      country: item.country,
-      coordinates: item.coordinates,
-      confidenceScore: item.confidenceScore,
-      detectionMethod: item.detectionMethod,
-      visualClues: item.visualClues
-    }
-    const updated = [newItem, ...history].slice(0, 25) // Keep last 25 analyses
-    localStorage.setItem(STORAGE_KEY_HISTORY, JSON.stringify(updated))
-    return updated
-  } catch (err) {
-    console.error('Failed to save analysis to history:', err)
-    return getAnalysisHistory()
+  let updated = getAnalysisHistory()
+  const newItem = {
+    id: item.id || `geo_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+    timestamp: item.timestamp || new Date().toISOString(),
+    imageName: item.imageName,
+    imageSize: item.imageSize,
+    imagePreview: item.imagePreview, // Persistent base64 data URL
+    locationName: item.locationName,
+    landmark: item.landmark || '',
+    city: item.city || '',
+    state: item.state || '',
+    country: item.country || '',
+    region: item.region || '',
+    formattedAddress: item.formattedAddress || '',
+    coordinates: item.coordinates,
+    withinIndia: Boolean(item.withinIndia),
+    verified: Boolean(item.verified),
+    sourceType: item.sourceType || (item.verified ? 'EXIF_GPS' : 'AI_ESTIMATE'),
+    confidenceScore: item.confidenceScore,
+    detectionMethod: item.detectionMethod,
+    visualClues: item.visualClues || [],
+    alternativeMatches: item.alternativeMatches || []
   }
+
+  try {
+    updated = [newItem, ...updated.filter(x => x.id !== newItem.id)].slice(0, 25)
+    localStorage.setItem(STORAGE_KEY_HISTORY, JSON.stringify(updated))
+  } catch (err) {
+    console.error('Failed to save analysis to localStorage:', err)
+  }
+
+  // Background sync to Supabase via secure Flask backend
+  requestHistoryApi('', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(newItem)
+  }).catch((err) => {
+    console.warn('Supabase history sync notice:', err)
+  })
+
+  return updated
+}
+
+export async function fetchAnalysisHistory() {
+  const res = await requestHistoryApi('', { method: 'GET' })
+  if (res.ok && Array.isArray(res.data?.history)) {
+    try {
+      localStorage.setItem(STORAGE_KEY_HISTORY, JSON.stringify(res.data.history.slice(0, 25)))
+    } catch (err) {
+      console.warn('Could not cache Supabase history locally:', err)
+    }
+    return { history: res.data.history, cloudSynced: true }
+  }
+  return { history: getAnalysisHistory(), cloudSynced: false }
 }
 
 export function deleteHistoryItem(id) {
+  let updated = getAnalysisHistory()
   try {
-    const history = getAnalysisHistory()
-    const updated = history.filter(item => item.id !== id)
+    updated = updated.filter(item => item.id !== id)
     localStorage.setItem(STORAGE_KEY_HISTORY, JSON.stringify(updated))
-    return updated
   } catch (err) {
-    console.error('Failed to delete history item:', err)
-    return getAnalysisHistory()
+    console.error('Failed to delete local history item:', err)
   }
+  return updated
+}
+
+export async function deleteHistoryItemAsync(id) {
+  const updated = deleteHistoryItem(id)
+  await requestHistoryApi(`/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  return updated
 }
 
 export function clearAllHistory() {
   localStorage.removeItem(STORAGE_KEY_HISTORY)
+  return []
+}
+
+export async function clearAllHistoryAsync() {
+  clearAllHistory()
+  await requestHistoryApi('', { method: 'DELETE' })
   return []
 }

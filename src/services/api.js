@@ -147,9 +147,9 @@ export async function analyzeImageLocation(file, onStageUpdate) {
 
   // Stage 3: Transmitting to Flask API
   const primaryUrl = getBackendUrl()
-  const candidateUrls = [primaryUrl, '/api/analyze', 'http://127.0.0.1:5000/api/analyze', 'http://localhost:5000/api/analyze']
+  const candidateUrls = ['/api/analyze', primaryUrl, 'http://127.0.0.1:5000/api/analyze', 'http://localhost:5000/api/analyze']
   const uniqueUrls = [...new Set(candidateUrls)]
-  onStageUpdate?.({ stage: 3, label: 'Detecting Visual Clues', detail: `Submitting image to Flask API at ${primaryUrl}...` })
+  onStageUpdate?.({ stage: 3, label: 'Detecting Visual Clues', detail: 'Submitting image to Flask geolocation backend...' })
 
   const formData = new FormData()
   formData.append('image', file, file.name)
@@ -162,7 +162,7 @@ export async function analyzeImageLocation(file, onStageUpdate) {
   for (const targetUrl of uniqueUrls) {
     try {
       const controller = new AbortController()
-      const timeoutId = setTimeout(() => controller.abort(), 35000)
+      const timeoutId = setTimeout(() => controller.abort(), 65000)
 
       response = await fetch(targetUrl, {
         method: 'POST',
@@ -176,6 +176,9 @@ export async function analyzeImageLocation(file, onStageUpdate) {
       }
     } catch (err) {
       lastError = err
+      if (err?.name === 'AbortError') {
+        break
+      }
     }
   }
 
@@ -196,7 +199,14 @@ export async function analyzeImageLocation(file, onStageUpdate) {
           city: responseData.city || '',
           state: responseData.state || '',
           country: responseData.country || '',
-          confidenceScore: responseData.confidence !== undefined ? Math.round(Number(responseData.confidence) * 10) / 10 : null,
+          confidenceScore: responseData.confidence !== undefined
+            ? Math.min(Math.round(Number(responseData.confidence) * 10) / 10, 95)
+            : null,
+          verified: false,
+          isEstimate: true,
+          matchPrecision: responseData.match_precision || 'unverified',
+          verificationStatus: responseData.verification_status || 'AI_UNCERTAIN',
+          resultReason: responseData.result_reason || responseData.message || '',
           sourceType: responseData.source_type || 'AI_ESTIMATE',
           exifStatus: responseData.exif_status || null,
           exifMessage: responseData.exif_message || null,
@@ -246,10 +256,19 @@ export async function analyzeImageLocation(file, onStageUpdate) {
         exifMessage: responseData.exif_message || '',
         placeValidated: Boolean(responseData.place_validated),
         validationProvider: responseData.validation_provider || '',
-        confidenceScore: responseData.confidence !== undefined ? Math.round(Number(responseData.confidence) * 10) / 10 : 85.0,
+        confidenceScore: (() => {
+          const isVerified = Boolean(responseData.verified)
+          const rawScore = responseData.confidence !== undefined
+            ? Math.round(Number(responseData.confidence) * 10) / 10
+            : (isVerified ? 99.8 : 75.0)
+          return isVerified ? rawScore : Math.min(rawScore, 95)
+        })(),
         verified: Boolean(responseData.verified),
+        isEstimate: responseData.is_estimate !== undefined ? Boolean(responseData.is_estimate) : !Boolean(responseData.verified),
+        matchPrecision: responseData.match_precision || (responseData.verified ? 'hardware_exif_gps' : 'exact_place'),
         verificationStatus: responseData.verification_status || (responseData.verified ? 'VERIFIED_HARDWARE_GPS' : 'AI_ESTIMATE_VALIDATED_PLACE'),
-        detectionMethod: responseData.method || (responseData.verified ? 'Direct Hardware Sensor GPS Extraction' : 'Gemini Vision AI + Google Validation'),
+        resultReason: responseData.result_reason || '',
+        detectionMethod: responseData.method || (responseData.verified ? 'Direct Hardware Sensor GPS Extraction' : 'Gemini Vision AI + Validation'),
         visualClues: responseData.visual_evidence || responseData.visual_clues || [],
         alternativeMatches: responseData.alternative_matches || [],
         metadata: responseData.metadata || {
@@ -297,7 +316,10 @@ export async function analyzeImageLocation(file, onStageUpdate) {
         geographicClassification: withinIndia ? 'Within India Geographic Bounds' : 'Outside India Geographic Bounds',
         confidenceScore: 99.4,
         verified: true,
+        isEstimate: false,
+        matchPrecision: 'hardware_exif_gps',
         verificationStatus: 'VERIFIED_HARDWARE_GPS',
+        resultReason: 'Coordinates extracted directly from camera EXIF GPS metadata.',
         detectionMethod: 'Direct Hardware Sensor GPS Extraction (Client Fallback)',
         visualClues: [
           'Camera Optical Sensor Geotag Verified',
@@ -313,11 +335,14 @@ export async function analyzeImageLocation(file, onStageUpdate) {
       }
     }
 
-    // Backend unreachable and no client EXIF GPS
+    // Backend unreachable/timed out and no client EXIF GPS
+    const isTimeout = lastError?.name === 'AbortError'
     return {
       success: false,
-      error: 'BACKEND_UNREACHABLE',
-      message: `Could not reach the Flask backend at ${primaryUrl}. Please ensure 'python backend/app.py' is running.`,
+      error: isTimeout ? 'ANALYSIS_TIMEOUT' : 'BACKEND_UNREACHABLE',
+      message: isTimeout
+        ? 'Vision AI analysis took longer than expected and timed out. Please try again.'
+        : `Could not reach the Flask backend at ${primaryUrl}. Please ensure 'python backend/app.py' is running.`,
       requires_key: false,
       extractedMetadata: {
         fileName: file.name,
@@ -377,18 +402,31 @@ export function decodePolyline(encoded) {
  * (proxies Google Routes API computeRoutes without exposing server API keys).
  */
 export async function computeRoute(origin, destination, travelMode = 'DRIVE') {
-  if (
-    !origin ||
-    !destination ||
-    typeof origin.latitude !== 'number' ||
-    typeof origin.longitude !== 'number' ||
-    typeof destination.latitude !== 'number' ||
-    typeof destination.longitude !== 'number'
-  ) {
+  const isValidPoint = (pt) =>
+    pt &&
+    Number.isFinite(Number(pt.latitude)) &&
+    Number.isFinite(Number(pt.longitude)) &&
+    Number(pt.latitude) >= -90 &&
+    Number(pt.latitude) <= 90 &&
+    Number(pt.longitude) >= -180 &&
+    Number(pt.longitude) <= 180
+
+  if (!isValidPoint(origin) || !isValidPoint(destination)) {
     return {
       success: false,
       error: 'INVALID_COORDINATES',
-      message: 'Valid origin and destination coordinates are required to compute a route.'
+      message: 'Valid origin and destination coordinates (-90..90 lat, -180..180 lng) are required to compute a route.'
+    }
+  }
+
+  if (
+    Math.abs(Number(origin.latitude) - Number(destination.latitude)) < 1e-6 &&
+    Math.abs(Number(origin.longitude) - Number(destination.longitude)) < 1e-6
+  ) {
+    return {
+      success: false,
+      error: 'IDENTICAL_COORDINATES',
+      message: 'Origin and destination coordinates are identical. Pick a different starting point.'
     }
   }
 
@@ -450,6 +488,8 @@ export async function computeRoute(origin, destination, travelMode = 'DRIVE') {
         durationSeconds: data.durationSeconds,
         durationText: data.durationText,
         encodedPolyline: data.encodedPolyline,
+        description: data.description || '',
+        routeLabels: data.routeLabels || [],
         path,
         provider: data.provider || 'Google Routes API'
       }
@@ -530,9 +570,12 @@ export async function validateCandidatePlace(candidate) {
         geographicClassification: data.geographic_classification || '',
         placeValidated: Boolean(data.place_validated),
         validationProvider: data.validation_provider || '',
-        confidenceScore: data.confidence ? Math.round(Number(data.confidence) * 10) / 10 : 75,
+        confidenceScore: data.confidence ? Math.min(Math.round(Number(data.confidence) * 10) / 10, 90) : 72,
         verified: false,
-        verificationStatus: 'AI_ESTIMATE_VALIDATED_PLACE',
+        isEstimate: true,
+        matchPrecision: data.match_precision || 'exact_place',
+        verificationStatus: data.verification_status || 'AI_ESTIMATE_VALIDATED_PLACE',
+        resultReason: data.result_reason || '',
         detectionMethod: data.method || 'Validated Alternative Candidate'
       }
     } catch (err) {

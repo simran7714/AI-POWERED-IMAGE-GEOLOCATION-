@@ -287,12 +287,20 @@ export default function ImageAnalysis({
           imageSize: `${(file.size / 1024).toFixed(1)} KB`,
           imagePreview: persistentThumbnail || imagePreview,
           locationName: result.locationName,
-          region: result.region,
+          landmark: result.landmark,
+          city: result.city,
+          state: result.state,
           country: result.country,
+          region: result.region,
+          formattedAddress: result.formattedAddress,
           coordinates: result.coordinates,
+          withinIndia: result.withinIndia,
+          verified: result.verified,
+          sourceType: result.sourceType,
           confidenceScore: result.confidenceScore,
           detectionMethod: result.detectionMethod,
-          visualClues: result.visualClues
+          visualClues: result.visualClues,
+          alternativeMatches: result.alternativeMatches
         })
         onAnalysisComplete(result)
       } else {
@@ -510,7 +518,12 @@ export default function ImageAnalysis({
               const targetAlt = analysisReport.coordinates.altitude
               const targetPlace = analysisReport.locationName || 'Identified Place'
               const targetRegion = analysisReport.region || analysisReport.formattedAddress || [analysisReport.city, analysisReport.state, analysisReport.country].filter(Boolean).join(', ')
-              const confidence = analysisReport.confidenceScore ?? 85
+              const rawConfidence = analysisReport.confidenceScore ?? (analysisReport.verified ? 99.8 : 75)
+              const confidence = analysisReport.verified
+                ? rawConfidence
+                : Math.min(Number(rawConfidence), 95)
+              const isCityFallback = analysisReport.verificationStatus === 'UNVERIFIED_CITY_ESTIMATE' || analysisReport.matchPrecision === 'city_fallback'
+              const isGoogleValidated = analysisReport.verificationStatus === 'AI_ESTIMATE_VALIDATED_PLACE' && !isCityFallback
 
               const distanceData = userCoords ? calculateHaversineDistance(userCoords.latitude, userCoords.longitude, targetLat, targetLng) : null
               const angleData = userCoords ? calculateCompassBearing(userCoords.latitude, userCoords.longitude, targetLat, targetLng) : null
@@ -537,9 +550,13 @@ export default function ImageAnalysis({
                       <span className={`text-xs font-mono font-semibold px-2.5 py-0.5 rounded-full border ${
                         analysisReport.verified
                           ? 'bg-green-500/15 text-green-700 dark:text-green-300 border-green-500/30'
-                          : 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30'
+                          : (isGoogleValidated
+                              ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30'
+                              : 'bg-orange-500/15 text-orange-700 dark:text-orange-300 border-orange-500/30')
                       }`}>
-                        {analysisReport.verified ? '✓ Exact GPS Metadata' : '⚡ AI Estimated Location'}
+                        {analysisReport.verified
+                          ? '✓ Exact EXIF GPS'
+                          : (isGoogleValidated ? '⚡ Google-Validated AI Estimate' : '~ Unverified AI Estimate')}
                       </span>
                     </div>
                   </div>
@@ -572,7 +589,7 @@ export default function ImageAnalysis({
                         <span>Place</span>
                       </span>
                       <span className="text-[11px] font-mono text-sage dark:text-dark-sage">
-                        {analysisReport.validationProvider || (analysisReport.verified ? 'WGS-84 Sensor' : 'Google Validated')}
+                        {analysisReport.validationProvider || (analysisReport.verified ? 'WGS-84 Sensor' : (isCityFallback ? 'City-Level Estimate' : 'AI Estimate'))}
                       </span>
                     </div>
 
@@ -685,6 +702,23 @@ export default function ImageAnalysis({
 
                   </div>
 
+                  {/* Reason / Estimate Notice */}
+                  {(analysisReport.resultReason || !analysisReport.verified) && (
+                    <div className={`p-3 rounded-xl border text-xs leading-relaxed ${
+                      analysisReport.verified
+                        ? 'bg-emerald-500/5 border-emerald-500/20 text-charcoal/80 dark:text-dark-warmwhite/80'
+                        : 'bg-amber-500/10 border-amber-500/30 text-amber-900 dark:text-amber-200'
+                    }`}>
+                      <span className="font-bold uppercase font-mono text-[10px] block mb-0.5">
+                        {analysisReport.verified ? 'Verification Reason' : (isCityFallback ? 'Unverified City-Level Estimate' : 'AI Estimation Reason')}
+                      </span>
+                      <span>
+                        {analysisReport.resultReason ||
+                          'No hardware EXIF GPS metadata was found; this result is an AI estimate inferred from visual clues.'}
+                      </span>
+                    </div>
+                  )}
+
                   {/* Visual Evidence Explanation */}
                   {analysisReport.visualClues && analysisReport.visualClues.length > 0 && (
                     <div className="space-y-2">
@@ -787,7 +821,7 @@ export default function ImageAnalysis({
                   </div>
                   {analysisReport.confidenceScore !== null && analysisReport.confidenceScore !== undefined && (
                     <span className="text-xs font-mono font-bold px-2 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300">
-                      {analysisReport.confidenceScore}% Confidence
+                      {Math.min(Number(analysisReport.confidenceScore), 95)}% Confidence
                     </span>
                   )}
                 </div>

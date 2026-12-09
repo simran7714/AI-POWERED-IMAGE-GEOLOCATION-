@@ -10,16 +10,34 @@ import {
   HardDrive,
   Image as ImageIcon
 } from 'lucide-react'
-import { getAnalysisHistory, deleteHistoryItem, clearAllHistory } from '../services/storage'
+import {
+  getAnalysisHistory,
+  fetchAnalysisHistory,
+  deleteHistoryItemAsync,
+  clearAllHistoryAsync
+} from '../services/storage'
 
 export default function HistoryModal({ isOpen, onClose, onSelectResult }) {
   const [history, setHistory] = useState([])
   const [failedImages, setFailedImages] = useState({})
+  const [isLoading, setIsLoading] = useState(false)
+  const [cloudSynced, setCloudSynced] = useState(false)
 
   useEffect(() => {
-    if (isOpen) {
-      setHistory(getAnalysisHistory())
-    }
+    if (!isOpen) return
+    let active = true
+    setHistory(getAnalysisHistory())
+    setIsLoading(true)
+    fetchAnalysisHistory()
+      .then((res) => {
+        if (!active) return
+        setHistory(res.history || [])
+        setCloudSynced(Boolean(res.cloudSynced))
+      })
+      .finally(() => {
+        if (active) setIsLoading(false)
+      })
+    return () => { active = false }
   }, [isOpen])
 
   if (!isOpen) return null
@@ -28,15 +46,15 @@ export default function HistoryModal({ isOpen, onClose, onSelectResult }) {
     setFailedImages((prev) => ({ ...prev, [id]: true }))
   }
 
-  const handleDelete = (id, e) => {
+  const handleDelete = async (id, e) => {
     e.stopPropagation()
-    const updated = deleteHistoryItem(id)
+    const updated = await deleteHistoryItemAsync(id)
     setHistory(updated)
   }
 
-  const handleClearAll = () => {
+  const handleClearAll = async () => {
     if (window.confirm('Are you sure you want to clear your entire analysis history?')) {
-      clearAllHistory()
+      await clearAllHistoryAsync()
       setHistory([])
     }
   }
@@ -63,7 +81,11 @@ export default function HistoryModal({ isOpen, onClose, onSelectResult }) {
                 Analysis History
               </h3>
               <p className="text-xs text-charcoal/60 dark:text-dark-warmwhite/60">
-                Previously identified photographs stored locally in your browser
+                {isLoading
+                  ? 'Syncing saved photographs from Supabase...'
+                  : (cloudSynced
+                      ? 'Synced with Supabase PostgreSQL database'
+                      : 'Previously identified photographs stored locally in your browser')}
               </p>
             </div>
           </div>

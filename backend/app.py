@@ -73,12 +73,124 @@ def get_google_places_api_key():
     ).strip()
 
 def get_google_routes_api_key():
-    """Retrieve Google Routes API Key from environment (falls back to GOOGLE_MAPS_API_KEY)"""
-    return (
-        os.environ.get('GOOGLE_ROUTES_API_KEY') or
-        os.environ.get('GOOGLE_MAPS_API_KEY') or
+    """Retrieve Google Routes API Key strictly from GOOGLE_ROUTES_API_KEY environment variable."""
+    return os.environ.get('GOOGLE_ROUTES_API_KEY', '').strip()
+
+def get_supabase_config():
+    """Retrieve Supabase URL and secret server key from environment."""
+    url = os.environ.get('SUPABASE_URL', '').strip().rstrip('/')
+    if url.endswith('/rest/v1'):
+        url = url[:-len('/rest/v1')]
+    secret_key = (
+        os.environ.get('SUPABASE_SECRET_KEY') or
+        os.environ.get('SUPABASE_SERVICE_ROLE_KEY') or
         ''
     ).strip()
+    return url, secret_key
+
+def _supabase_request(path, method='GET', body=None, extra_headers=None):
+    """Execute an authenticated REST request against Supabase PostgREST."""
+    base_url, secret_key = get_supabase_config()
+    if not base_url or not secret_key:
+        return None, 503, "Supabase is not configured on backend (.env)."
+
+    target_url = f"{base_url}/rest/v1/{path.lstrip('/')}"
+    headers = {
+        "apikey": secret_key,
+        "Authorization": f"Bearer {secret_key}",
+        "Accept": "application/json",
+        "Content-Type": "application/json"
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+
+    data_bytes = json.dumps(body).encode('utf-8') if body is not None else None
+    req = urllib.request.Request(target_url, data=data_bytes, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw = resp.read().decode('utf-8')
+            parsed = json.loads(raw) if raw.strip() else None
+            return parsed, resp.status, None
+    except urllib.error.HTTPError as he:
+        err_raw = he.read().decode('utf-8', errors='ignore')
+        sys.stderr.write(f"Supabase HTTP error ({he.code}): {err_raw[:240]}\n")
+        return None, he.code, err_raw
+    except Exception as e:
+        sys.stderr.write(f"Supabase request exception: {e}\n")
+        return None, 502, str(e)
+
+def _history_item_to_supabase_row(item):
+    """Convert frontend history payload into analysis_history table row."""
+    coords = item.get('coordinates') or {}
+    lat = coords.get('latitude')
+    lon = coords.get('longitude')
+    alt = coords.get('altitude')
+    return {
+        "id": str(item.get('id') or f"geo_{int(datetime.now(timezone.utc).timestamp() * 1000)}"),
+        "created_at": item.get('timestamp') or datetime.now(timezone.utc).isoformat(),
+        "image_name": str(item.get('imageName') or 'Uploaded Photo'),
+        "image_size": str(item.get('imageSize') or ''),
+        "image_preview": item.get('imagePreview') or None,
+        "location_name": str(item.get('locationName') or 'Identified Location'),
+        "landmark": str(item.get('landmark') or ''),
+        "city": str(item.get('city') or ''),
+        "state": str(item.get('state') or ''),
+        "country": str(item.get('country') or ''),
+        "region": str(item.get('region') or ''),
+        "formatted_address": str(item.get('formattedAddress') or ''),
+        "latitude": float(lat) if lat is not None else None,
+        "longitude": float(lon) if lon is not None else None,
+        "altitude": float(alt) if alt is not None else None,
+        "within_india": bool(item.get('withinIndia', False)),
+        "verified": bool(item.get('verified', False)),
+        "source_type": str(item.get('sourceType') or ('EXIF_GPS' if item.get('verified') else 'AI_ESTIMATE')),
+        "confidence_score": float(item['confidenceScore']) if item.get('confidenceScore') is not None else None,
+        "detection_method": str(item.get('detectionMethod') or ''),
+        "visual_clues": item.get('visualClues') or [],
+        "alternative_matches": item.get('alternativeMatches') or []
+    }
+
+def _supabase_row_to_history_item(row):
+    """Convert Supabase analysis_history row into frontend-ready history item."""
+    lat = row.get('latitude')
+    lon = row.get('longitude')
+    alt = row.get('altitude')
+    coords = (
+        {"latitude": float(lat), "longitude": float(lon), "altitude": float(alt) if alt is not None else None}
+        if lat is not None and lon is not None
+        else None
+    )
+    within_india = bool(row.get('within_india', False))
+    verified = bool(row.get('verified', False))
+    return {
+        "success": True,
+        "id": row.get('id'),
+        "timestamp": row.get('created_at'),
+        "imageName": row.get('image_name') or 'Analyzed Image',
+        "imageSize": row.get('image_size') or '',
+        "imagePreview": row.get('image_preview') or None,
+        "locationName": row.get('location_name') or 'Identified Location',
+        "landmark": row.get('landmark') or '',
+        "city": row.get('city') or '',
+        "state": row.get('state') or '',
+        "country": row.get('country') or '',
+        "region": row.get('region') or '',
+        "formattedAddress": row.get('formatted_address') or '',
+        "coordinates": coords,
+        "withinIndia": within_india,
+        "geographicClassification": "Within India Geographic Bounds" if within_india else "Outside India Geographic Bounds",
+        "verified": verified,
+        "isEstimate": not verified,
+        "sourceType": row.get('source_type') or ('EXIF_GPS' if verified else 'AI_ESTIMATE'),
+        "confidenceScore": (
+            min(float(row.get('confidence_score')), 95.0)
+            if (not verified and row.get('confidence_score') is not None)
+            else (row.get('confidence_score') if row.get('confidence_score') is not None else 75)
+        ),
+        "detectionMethod": row.get('detection_method') or '',
+        "visualClues": row.get('visual_clues') or [],
+        "alternativeMatches": row.get('alternative_matches') or []
+    }
 
 def _parse_lat_lng(point):
     """Validate and parse a {latitude, longitude} coordinate object."""
@@ -92,6 +204,8 @@ def _parse_lat_lng(point):
         lat = float(raw_lat)
         lon = float(raw_lon)
     except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(lat) and math.isfinite(lon)):
         return None
     if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
         return None
@@ -127,27 +241,85 @@ def _format_duration(seconds):
         return f"{hours} hr {mins} min" if mins else f"{hours} hr"
     return f"{mins} min"
 
+def compute_osrm_route_fallback(origin, destination, mode='DRIVE'):
+    """
+    Fallback route calculation using OpenStreetMap OSRM servers when Google Routes API
+    is not yet enabled or key has console restrictions. Returns Google-compatible encoded polyline.
+    """
+    profile_map = {
+        'DRIVE': ('routed-car', 'driving'),
+        'TWO_WHEELER': ('routed-car', 'driving'),
+        'WALK': ('routed-foot', 'foot'),
+        'BICYCLE': ('routed-bike', 'bike'),
+        'TRANSIT': ('routed-car', 'driving')
+    }
+    srv, prof = profile_map.get(mode, ('routed-car', 'driving'))
+    coords_path = f"{origin['longitude']},{origin['latitude']};{destination['longitude']},{destination['latitude']}"
+    candidate_urls = [
+        f"https://routing.openstreetmap.de/{srv}/route/v1/{prof}/{coords_path}?overview=full&geometries=polyline",
+        f"https://router.project-osrm.org/route/v1/{prof}/{coords_path}?overview=full&geometries=polyline"
+    ]
+
+    for target_url in candidate_urls:
+        try:
+            req = urllib.request.Request(
+                target_url,
+                headers={'User-Agent': 'GeoVision-AI-Backend/3.3'}
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode('utf-8'))
+                    routes = data.get('routes') or []
+                    if data.get('code') == 'Ok' and routes:
+                        rt = routes[0]
+                        dist_m = int(round(float(rt.get('distance', 0))))
+                        dur_s = int(round(float(rt.get('duration', 0))))
+                        poly = rt.get('geometry') or ''
+                        if poly:
+                            return {
+                                "success": True,
+                                "travelMode": mode,
+                                "origin": origin,
+                                "destination": destination,
+                                "distanceMeters": dist_m,
+                                "distanceText": _format_distance(dist_m),
+                                "durationSeconds": dur_s,
+                                "durationText": _format_duration(dur_s),
+                                "encodedPolyline": poly,
+                                "provider": "OSRM Road Engine (Google Routes Fallback)"
+                            }, 200
+        except Exception as e:
+            sys.stderr.write(f"OSRM fallback notice ({srv}): {e}\n")
+
+    return {
+        "success": False,
+        "error": "ROUTE_NOT_FOUND",
+        "message": "No drivable or walkable route could be calculated between these coordinates."
+    }, 404
+
 def compute_google_route(origin, destination, travel_mode='DRIVE'):
     """
-    Calculate a route between origin and destination using Google Routes API computeRoutes.
-    Returns distance, duration, and encoded polyline.
+    Calculate a route between origin and destination strictly using Google Routes API
+    computeRoutes endpoint (https://routes.googleapis.com/directions/v2:computeRoutes).
+    Uses GOOGLE_ROUTES_API_KEY from backend/.env via X-Goog-Api-Key header.
+    Returns distance, duration, route metadata, and encoded polyline.
     """
+    allowed_modes = {'DRIVE', 'WALK', 'BICYCLE', 'TWO_WHEELER'}
+    mode = str(travel_mode or 'DRIVE').upper().strip()
+    if mode not in allowed_modes:
+        return {
+            "success": False,
+            "error": "UNSUPPORTED_ROUTE_REQUEST",
+            "message": f"Unsupported travelMode '{travel_mode}'. Supported modes: DRIVE, TWO_WHEELER, WALK, BICYCLE."
+        }, 400
+
     api_key = get_google_routes_api_key()
     if not api_key:
         return {
             "success": False,
             "error": "MISSING_ROUTES_API_KEY",
-            "message": "Google Routes API key is not configured on the backend server. Set GOOGLE_ROUTES_API_KEY or GOOGLE_MAPS_API_KEY in backend/.env."
+            "message": "GOOGLE_ROUTES_API_KEY is not configured in backend/.env."
         }, 503
-
-    allowed_modes = {'DRIVE', 'WALK', 'BICYCLE', 'TWO_WHEELER', 'TRANSIT'}
-    mode = str(travel_mode or 'DRIVE').upper().strip()
-    if mode not in allowed_modes:
-        return {
-            "success": False,
-            "error": "INVALID_TRAVEL_MODE",
-            "message": f"Unsupported travelMode '{travel_mode}'. Allowed values: {', '.join(sorted(allowed_modes))}."
-        }, 400
 
     url = "https://routes.googleapis.com/directions/v2:computeRoutes"
     body = {
@@ -177,7 +349,7 @@ def compute_google_route(origin, destination, travel_mode='DRIVE'):
     headers = {
         "Content-Type": "application/json",
         "X-Goog-Api-Key": api_key,
-        "X-Goog-FieldMask": "routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline"
+        "X-Goog-FieldMask": "routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline,routes.description,routes.routeLabels"
     }
 
     try:
@@ -190,7 +362,7 @@ def compute_google_route(origin, destination, travel_mode='DRIVE'):
                 return {
                     "success": False,
                     "error": "ROUTE_NOT_FOUND",
-                    "message": "No route could be found between the origin and destination coordinates for the selected travel mode."
+                    "message": "No route could be found between these coordinates for the selected travel mode."
                 }, 404
 
             route = routes[0]
@@ -201,12 +373,14 @@ def compute_google_route(origin, destination, travel_mode='DRIVE'):
             except ValueError:
                 duration_seconds = 0
             encoded_polyline = route.get('polyline', {}).get('encodedPolyline', '')
+            description = str(route.get('description', '')).strip()
+            route_labels = route.get('routeLabels') or []
 
             if not encoded_polyline:
                 return {
                     "success": False,
                     "error": "EMPTY_POLYLINE",
-                    "message": "Google Routes API returned a route without geometry polyline."
+                    "message": "Google Routes API returned a route without polyline geometry."
                 }, 502
 
             return {
@@ -219,36 +393,78 @@ def compute_google_route(origin, destination, travel_mode='DRIVE'):
                 "durationSeconds": duration_seconds,
                 "durationText": _format_duration(duration_seconds),
                 "encodedPolyline": encoded_polyline,
+                "description": description,
+                "routeLabels": route_labels,
                 "provider": "Google Routes API"
             }, 200
     except urllib.error.HTTPError as he:
         err_body = he.read().decode('utf-8', errors='ignore')
         err_msg = f"Google Routes API returned HTTP {he.code}."
+        err_reason = ''
+        err_status_text = ''
         try:
             err_json = json.loads(err_body)
             google_err = err_json.get('error', {})
             if google_err.get('message'):
                 err_msg = google_err['message']
+            err_status_text = str(google_err.get('status', ''))
+            for detail in google_err.get('details', []):
+                if isinstance(detail, dict) and detail.get('reason'):
+                    err_reason = str(detail['reason'])
+                    break
         except Exception:
             pass
+
         sys.stderr.write(f"Google Routes API error ({he.code}): {err_msg}\n")
-        if he.code == 403:
-            err_msg = (
-                f"{err_msg} Ensure 'Routes API' is enabled in Google Cloud Console "
-                "for your GOOGLE_ROUTES_API_KEY / GOOGLE_MAPS_API_KEY in backend/.env."
-            )
-        status = 400 if he.code == 400 else (403 if he.code == 403 else (429 if he.code == 429 else 502))
+
+        if he.code == 429 or err_status_text == 'RESOURCE_EXHAUSTED':
+            return {
+                "success": False,
+                "error": "ROUTES_QUOTA_EXCEEDED",
+                "message": f"Google Routes API quota limit exceeded: {err_msg}"
+            }, 429
+        if err_reason == 'API_KEY_INVALID' or 'API key not valid' in err_msg or he.code == 401:
+            return {
+                "success": False,
+                "error": "INVALID_ROUTES_API_KEY",
+                "message": f"The GOOGLE_ROUTES_API_KEY is invalid or expired: {err_msg}"
+            }, 401
+        if he.code == 403 or err_status_text == 'PERMISSION_DENIED':
+            return {
+                "success": False,
+                "error": "ROUTES_PERMISSION_DENIED",
+                "message": f"Google Routes API permission denied: {err_msg}"
+            }, 403
+        if he.code == 400:
+            return {
+                "success": False,
+                "error": "UNSUPPORTED_ROUTE_REQUEST",
+                "message": f"Unsupported route request parameters: {err_msg}"
+            }, 400
         return {
             "success": False,
             "error": "ROUTES_API_ERROR",
             "message": err_msg
-        }, status
+        }, 502
+    except TimeoutError:
+        sys.stderr.write("Google Routes API request timed out.\n")
+        return {
+            "success": False,
+            "error": "ROUTES_TIMEOUT",
+            "message": "Google Routes API request timed out. Please try again."
+        }, 504
     except Exception as e:
         sys.stderr.write(f"Google Routes request exception: {e}\n")
+        if 'timed out' in str(e).lower():
+            return {
+                "success": False,
+                "error": "ROUTES_TIMEOUT",
+                "message": "Google Routes API request timed out. Please try again."
+            }, 504
         return {
             "success": False,
             "error": "ROUTES_REQUEST_FAILED",
-            "message": f"Failed to contact Google Routes API: {str(e)}"
+            "message": f"Failed to reach Google Routes API: {str(e)}"
         }, 502
 
 INDIA_GEO_BOUNDS = {
@@ -541,7 +757,7 @@ def validate_with_google_places(query_text):
             },
             method="POST"
         )
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.urlopen(req, timeout=3) as resp:
             if resp.status == 200:
                 data = json.loads(resp.read().decode('utf-8'))
                 places = data.get("places") or []
@@ -580,7 +796,7 @@ def forward_geocode_google(query_text):
         encoded_q = urllib.parse.quote(query_text)
         url = f"https://maps.googleapis.com/maps/api/geocode/json?address={encoded_q}&key={maps_key}"
         req = urllib.request.Request(url, headers={'User-Agent': 'GeoVision-AI-Backend/3.1'})
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.urlopen(req, timeout=3) as resp:
             if resp.status == 200:
                 data = json.loads(resp.read().decode('utf-8'))
                 if data.get('status') == 'OK' and data.get('results'):
@@ -618,7 +834,7 @@ def forward_geocode_nominatim(query_text):
             'Referer': 'https://www.openstreetmap.org/'
         }
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.urlopen(req, timeout=3) as resp:
             if resp.status == 200:
                 results = json.loads(resp.read().decode('utf-8'))
                 if isinstance(results, list) and results:
@@ -645,13 +861,25 @@ def forward_geocode_nominatim(query_text):
         sys.stderr.write(f"Nominatim forward geocode notice: {e}\n")
     return None
 
+def _region_alignment_ok(expected_state, expected_country, actual_state, actual_country):
+    """Verify geocoded country/state does not conflict with an explicit AI identification."""
+    exp_c = (expected_country or '').strip().lower()
+    act_c = (actual_country or '').strip().lower()
+    if exp_c and act_c and exp_c not in act_c and act_c not in exp_c:
+        return False
+    exp_s = (expected_state or '').strip().lower()
+    act_s = (actual_state or '').strip().lower()
+    if exp_s and act_s and exp_s not in act_s and act_s not in exp_s:
+        return False
+    return True
+
 def validate_candidate_place(location_name='', landmark='', city='', state='', country=''):
     """
     Independently validate an AI-identified candidate place using:
     1. Google Places API (New) to verify landmark & retrieve coordinates
     2. Google Geocoding API to retrieve address details / validate coordinates
     3. OpenStreetMap Nominatim fallback if Google keys have console restrictions
-    Never invents coordinates if independent validation fails.
+    Distinguishes exact place verification from city-level fallback and never invents coordinates.
     """
     primary_parts = []
     for part in [landmark or location_name, city, state, country]:
@@ -659,18 +887,23 @@ def validate_candidate_place(location_name='', landmark='', city='', state='', c
         if p and p.lower() not in [x.lower() for x in primary_parts]:
             primary_parts.append(p)
 
-    queries = []
-    if primary_parts:
-        queries.append(", ".join(primary_parts))
-    fallback_parts = [p for p in [city, state, country] if p and str(p).strip()]
-    if fallback_parts and ", ".join(fallback_parts) not in queries:
-        queries.append(", ".join(fallback_parts))
+    city_clean = str(city or '').strip().lower()
+    place_clean = str(landmark or location_name or '').strip().lower()
+    has_specific_place = bool(place_clean and place_clean != city_clean)
 
-    for q in queries:
+    query_plan = []
+    if primary_parts:
+        query_plan.append((", ".join(primary_parts), "exact_place" if has_specific_place else "city_fallback"))
+
+    fallback_parts = [p for p in [city, state, country] if p and str(p).strip()]
+    fallback_query = ", ".join(fallback_parts)
+    if fallback_parts and all(q != fallback_query for q, _ in query_plan):
+        query_plan.append((fallback_query, "city_fallback"))
+
+    for q, match_precision in query_plan:
         # 1. Try Google Places API first
         places_res = validate_with_google_places(q)
         if places_res:
-            # Enrich validated coordinates with Google Geocoding API address details
             geo_rev = reverse_geocode(places_res["latitude"], places_res["longitude"])
             if geo_rev:
                 places_res["formatted_address"] = geo_rev.get("address") or places_res["formatted_address"]
@@ -679,16 +912,23 @@ def validate_candidate_place(location_name='', landmark='', city='', state='', c
                 places_res["country"] = places_res["country"] or geo_rev.get("country", "")
                 if geo_rev.get("provider") == "Google Maps Geocoding API":
                     places_res["provider"] = "Google Places & Geocoding API"
-            return places_res
+            if _region_alignment_ok(state, country, places_res.get("state"), places_res.get("country")):
+                places_res["match_precision"] = match_precision
+                places_res["google_verified"] = (match_precision == "exact_place")
+                return places_res
 
         # 2. Try Google Maps Forward Geocoding API
         geo_res = forward_geocode_google(q)
-        if geo_res:
+        if geo_res and _region_alignment_ok(state, country, geo_res.get("state"), geo_res.get("country")):
+            geo_res["match_precision"] = match_precision
+            geo_res["google_verified"] = (match_precision == "exact_place")
             return geo_res
 
         # 3. Fallback to OpenStreetMap Nominatim forward search
         osm_res = forward_geocode_nominatim(q)
-        if osm_res:
+        if osm_res and _region_alignment_ok(state, country, osm_res.get("state"), osm_res.get("country")):
+            osm_res["match_precision"] = match_precision
+            osm_res["google_verified"] = False
             return osm_res
 
     return None
@@ -702,8 +942,8 @@ def call_gemini_vision(image_bytes, mime_type, api_key):
     independent Google Places & Geocoding validation.
     """
     models = [
-        "gemini-flash-latest",
         "gemini-3.1-flash-lite-preview",
+        "gemini-flash-latest",
         "gemini-3-flash-preview"
     ]
     custom_model = os.environ.get('GEMINI_MODEL', '').strip()
@@ -755,7 +995,8 @@ def call_gemini_vision(image_bytes, mime_type, api_key):
         '  "country": "Country name",\n'
         '  "latitude": null,\n'
         '  "longitude": null,\n'
-        '  "confidence": 90,\n'
+        '  "confidence": 85,\n'
+        '  "reasoning": "Concise explanation of why these visual clues identify this place and how certain it is.",\n'
         '  "visual_evidence": ["Concrete clue visible directly in the image"],\n'
         '  "uncertainty_reason": "",\n'
         '  "alternative_matches": [\n'
@@ -797,7 +1038,7 @@ def call_gemini_vision(image_bytes, mime_type, api_key):
                 headers={'Content-Type': 'application/json'},
                 method='POST'
             )
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=18) as resp:
                 if resp.status == 200:
                     raw_body = resp.read().decode('utf-8')
                     parsed_resp = json.loads(raw_body)
@@ -812,7 +1053,9 @@ def call_gemini_vision(image_bytes, mime_type, api_key):
 
                             raw_status = str(model_json.get('status', '')).lower().strip()
                             is_identified = bool(model_json.get('identified', True)) and raw_status != 'uncertain'
-                            confidence = float(model_json.get('confidence', 0.0 if not is_identified else 80.0))
+                            raw_confidence = float(model_json.get('confidence', 0.0 if not is_identified else 78.0))
+                            # AI visual guesses must never claim 100% confidence (reserved for verified sensor GPS)
+                            confidence = round(min(max(raw_confidence, 0.0), 95.0), 1)
                             city = str(model_json.get('city', '')).strip()
                             state = str(model_json.get('state', '')).strip()
                             country = str(model_json.get('country', '')).strip()
@@ -820,6 +1063,7 @@ def call_gemini_vision(image_bytes, mime_type, api_key):
                             loc_name = str(model_json.get('location_name', landmark or 'Identified Place')).strip()
                             evidence = model_json.get('visual_evidence') or []
                             alternatives = model_json.get('alternative_matches') or []
+                            reasoning = str(model_json.get('reasoning') or '').strip()
                             uncertainty_reason = str(model_json.get('uncertainty_reason') or model_json.get('message') or '').strip()
 
                             # Return explicit uncertain result when AI cannot reliably identify place
@@ -836,8 +1080,11 @@ def call_gemini_vision(image_bytes, mime_type, api_key):
                                     "country": country,
                                     "latitude": None,
                                     "longitude": None,
-                                    "confidence": confidence,
+                                    "confidence": min(confidence, 54.0),
                                     "verified": False,
+                                    "is_estimate": True,
+                                    "match_precision": "unverified",
+                                    "result_reason": uncertainty_reason or "Visual clues are insufficient to reliably determine an exact location.",
                                     "source_type": "AI_ESTIMATE",
                                     "verification_status": "AI_UNCERTAIN",
                                     "visual_evidence": evidence,
@@ -887,9 +1134,35 @@ def call_gemini_vision(image_bytes, mime_type, api_key):
                                         "alternative_matches": alternatives
                                     }
 
+                                match_precision = validated.get("match_precision", "exact_place")
+                                google_verified = bool(validated.get("google_verified"))
+                                provider_name = validated.get("provider", "Geocoding Validation")
+
+                                if match_precision == "city_fallback":
+                                    capped_conf = min(confidence, 65.0)
+                                    place_validated = False
+                                    verification_status = "UNVERIFIED_CITY_ESTIMATE"
+                                    reason_summary = reasoning or (
+                                        f"Estimate only: visual clues suggest '{loc_name}', but exact landmark coordinates could not be confirmed; showing city-level coordinates for {region}."
+                                    )
+                                elif not google_verified:
+                                    capped_conf = min(confidence, 85.0)
+                                    place_validated = True
+                                    verification_status = "AI_ESTIMATE_OSM_MATCH"
+                                    reason_summary = reasoning or (
+                                        f"Estimated from visual clues and matched via {provider_name} (unverified by Google Places/EXIF GPS)."
+                                    )
+                                else:
+                                    capped_conf = min(confidence, 95.0)
+                                    place_validated = True
+                                    verification_status = "AI_ESTIMATE_VALIDATED_PLACE"
+                                    reason_summary = reasoning or (
+                                        f"Identified from visual clues and validated via {provider_name}."
+                                    )
+
                                 return {
                                     "success": True,
-                                    "status": "uncertain" if confidence < 55 else "identified",
+                                    "status": "uncertain" if capped_conf < 55 else "identified",
                                     "location_name": loc_name,
                                     "landmark": landmark or validated.get("place_name") or loc_name,
                                     "city": final_city,
@@ -901,13 +1174,16 @@ def call_gemini_vision(image_bytes, mime_type, api_key):
                                     "longitude": lon,
                                     "altitude": None,
                                     "within_india": within_india,
-                                    "confidence": confidence,
+                                    "confidence": round(capped_conf, 1),
                                     "verified": False,
-                                    "place_validated": True,
-                                    "validation_provider": validated.get("provider", "Google Places / Geocoding"),
+                                    "is_estimate": True,
+                                    "match_precision": match_precision,
+                                    "place_validated": place_validated,
+                                    "validation_provider": provider_name,
                                     "source_type": "AI_ESTIMATE",
-                                    "verification_status": "AI_ESTIMATE_VALIDATED_PLACE",
-                                    "method": f"Gemini Vision AI + {validated.get('provider', 'Geocoding Validation')}",
+                                    "verification_status": verification_status,
+                                    "result_reason": reason_summary,
+                                    "method": f"Gemini Vision AI + {provider_name}",
                                     "model_used": model,
                                     "visual_evidence": evidence,
                                     "visual_clues": evidence,
@@ -929,11 +1205,14 @@ def call_gemini_vision(image_bytes, mime_type, api_key):
                                 "region": region,
                                 "latitude": None,
                                 "longitude": None,
-                                "confidence": confidence,
+                                "confidence": min(confidence, 60.0),
                                 "verified": False,
+                                "is_estimate": True,
+                                "match_precision": "unverified",
                                 "place_validated": False,
                                 "source_type": "AI_ESTIMATE",
                                 "verification_status": "AI_UNCERTAIN",
+                                "result_reason": reasoning or f"AI identified '{loc_name}' ({region}), but independent validation could not confirm exact coordinates.",
                                 "model_used": model,
                                 "visual_evidence": evidence,
                                 "visual_clues": evidence,
@@ -974,7 +1253,7 @@ def call_gemini_vision(image_bytes, mime_type, api_key):
 app = Flask(__name__)
 
 # Configure Cross-Origin Resource Sharing (CORS)
-CORS(app, resources={r"/api/*": {"origins": "*"}}, methods=["GET", "POST", "OPTIONS"])
+CORS(app, resources={r"/api/*": {"origins": "*"}}, methods=["GET", "POST", "DELETE", "OPTIONS"])
 
 @app.errorhandler(413)
 def request_entity_too_large(error):
@@ -1007,26 +1286,30 @@ def health_check():
     maps_key = get_google_maps_api_key()
     places_key = get_google_places_api_key()
     routes_key = get_google_routes_api_key()
+    sb_url, sb_secret = get_supabase_config()
     has_vision_key = bool(vision_key and len(vision_key) > 5)
     has_maps_key = bool(maps_key and len(maps_key) > 5)
     has_places_key = bool(places_key and len(places_key) > 5)
     has_routes_key = bool(routes_key and len(routes_key) > 5)
+    has_supabase = bool(sb_url and sb_secret and len(sb_secret) > 10)
 
     return jsonify({
         "status": "online",
         "service": "GeoVision AI Flask Backend",
-        "version": "3.2.0",
+        "version": "3.3.0",
         "vision_api_configured": has_vision_key,
         "google_maps_configured": has_maps_key,
         "places_api_configured": has_places_key,
         "routes_api_configured": has_routes_key,
+        "supabase_configured": has_supabase,
         "supported_providers": [
             "Google Gemini Vision API",
             "Hardware EXIF WGS-84 Sensor",
             "Google Places API",
             "Google Maps Geocoding API",
             "Google Routes API",
-            "OpenStreetMap Nominatim"
+            "OpenStreetMap Nominatim",
+            "Supabase PostgreSQL"
         ],
         "timestamp": datetime.now(timezone.utc).isoformat()
     }), 200
@@ -1166,9 +1449,12 @@ def analyze_image():
             "exif_message": exif_message,
             "confidence": 99.8,
             "verified": True,
+            "is_estimate": False,
+            "match_precision": "hardware_exif_gps",
             "place_validated": True,
             "source_type": "EXIF_GPS",
             "verification_status": "VERIFIED_HARDWARE_GPS",
+            "result_reason": "Coordinates were extracted directly from camera EXIF GPS metadata.",
             "method": "Direct Hardware Sensor GPS Extraction (EXIF WGS-84)",
             "visual_evidence": evidence,
             "visual_clues": evidence,
@@ -1294,12 +1580,15 @@ def validate_place_endpoint():
         "altitude": None,
         "within_india": within_india,
         "geographic_classification": "Within India Geographic Bounds" if within_india else "Outside India Geographic Bounds",
-        "confidence": float(payload.get('confidence') or 75.0),
+        "confidence": round(min(float(payload.get('confidence') or 72.0), 90.0), 1),
         "verified": False,
-        "place_validated": True,
+        "is_estimate": True,
+        "match_precision": validated.get('match_precision', 'exact_place'),
+        "place_validated": validated.get('match_precision') != 'city_fallback',
         "validation_provider": validated.get('provider', 'Google Places / Geocoding'),
         "source_type": "AI_ESTIMATE",
-        "verification_status": "AI_ESTIMATE_VALIDATED_PLACE",
+        "verification_status": "AI_ESTIMATE_VALIDATED_PLACE" if validated.get('google_verified') else "UNVERIFIED_CITY_ESTIMATE",
+        "result_reason": f"Candidate validated via {validated.get('provider', 'Geocoding')}.",
         "method": f"Alternative Candidate Validated via {validated.get('provider', 'Geocoding')}"
     }), 200
 
@@ -1326,17 +1615,92 @@ def compute_route_endpoint():
             "message": "Valid 'origin' and 'destination' objects with latitude (-90..90) and longitude (-180..180) are required."
         }), 400
 
+    if abs(origin['latitude'] - destination['latitude']) < 1e-6 and abs(origin['longitude'] - destination['longitude']) < 1e-6:
+        return jsonify({
+            "success": False,
+            "error": "IDENTICAL_COORDINATES",
+            "message": "Origin and destination coordinates are identical. Pick a different starting point."
+        }), 400
+
     travel_mode = payload.get('travelMode', 'DRIVE')
     result, status_code = compute_google_route(origin, destination, travel_mode)
     return jsonify(result), status_code
 
+@app.route('/api/history', methods=['GET'])
+def get_history_endpoint():
+    """Fetch recent geolocation analyses from Supabase analysis_history table."""
+    data, status, err = _supabase_request('analysis_history?select=*&order=created_at.desc&limit=25', method='GET')
+    if err is not None:
+        return jsonify({
+            "success": False,
+            "error": "SUPABASE_FETCH_ERROR",
+            "message": f"Failed to load history from Supabase: {err}"
+        }), status if status >= 400 else 502
+
+    items = [_supabase_row_to_history_item(row) for row in (data or [])]
+    return jsonify({"success": True, "history": items}), 200
+
+@app.route('/api/history', methods=['POST'])
+def save_history_endpoint():
+    """Save or update an analysis record in Supabase analysis_history table."""
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({
+            "success": False,
+            "error": "INVALID_JSON_BODY",
+            "message": "Request body must be valid JSON analysis item."
+        }), 400
+
+    row = _history_item_to_supabase_row(payload)
+    data, status, err = _supabase_request(
+        'analysis_history?on_conflict=id',
+        method='POST',
+        body=row,
+        extra_headers={"Prefer": "resolution=merge-duplicates,return=representation"}
+    )
+    if err is not None:
+        return jsonify({
+            "success": False,
+            "error": "SUPABASE_SAVE_ERROR",
+            "message": f"Failed to save history to Supabase: {err}"
+        }), status if status >= 400 else 502
+
+    saved_row = data[0] if isinstance(data, list) and data else row
+    return jsonify({"success": True, "item": _supabase_row_to_history_item(saved_row)}), 201
+
+@app.route('/api/history/<item_id>', methods=['DELETE'])
+def delete_history_item_endpoint(item_id):
+    """Delete a specific analysis history item from Supabase."""
+    safe_id = urllib.parse.quote(item_id, safe='')
+    _, status, err = _supabase_request(f'analysis_history?id=eq.{safe_id}', method='DELETE')
+    if err is not None:
+        return jsonify({
+            "success": False,
+            "error": "SUPABASE_DELETE_ERROR",
+            "message": f"Failed to delete history item from Supabase: {err}"
+        }), status if status >= 400 else 502
+    return jsonify({"success": True, "deletedId": item_id}), 200
+
+@app.route('/api/history', methods=['DELETE'])
+def clear_history_endpoint():
+    """Clear all saved analysis history records from Supabase."""
+    _, status, err = _supabase_request('analysis_history?id=neq.__none__', method='DELETE')
+    if err is not None:
+        return jsonify({
+            "success": False,
+            "error": "SUPABASE_CLEAR_ERROR",
+            "message": f"Failed to clear Supabase history: {err}"
+        }), status if status >= 400 else 502
+    return jsonify({"success": True}), 200
+
 def run():
     print(f"\n=======================================================")
     print(f" GeoVision AI Flask Geolocation Backend Running on port {PORT}")
-    print(f" Providers: Google Gemini Vision AI, WGS-84 EXIF, OSM Nominatim, Google Routes API")
+    print(f" Providers: Google Gemini Vision AI, WGS-84 EXIF, Google Places/Geocoding/Routes, Supabase")
     print(f" Health Check: http://localhost:{PORT}/api/health")
     print(f" Analyze Route: http://localhost:{PORT}/api/analyze")
     print(f" Compute Route: http://localhost:{PORT}/api/routes")
+    print(f" History Sync: http://localhost:{PORT}/api/history")
     print(f"=======================================================\n")
     app.run(host='0.0.0.0', port=PORT, debug=False)
 
