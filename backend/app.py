@@ -741,112 +741,154 @@ def _parse_google_address_components(components):
             country = long_name
     return city, state, country
 
-def validate_with_google_places(query_text):
-    """Validate a candidate place using Google Places API (New) text search."""
+GENERIC_PLACE_WORDS = {
+    'the', 'a', 'an', 'of', 'in', 'at', 'on', 'and', 'for', 'to', 'near', 'opp', 'opposite',
+    'road', 'street', 'st', 'rd', 'avenue', 'ave', 'lane', 'nagar', 'layout', 'cross', 'main',
+    'city', 'town', 'village', 'district', 'taluk', 'state', 'india', 'mall', 'center', 'centre',
+    'complex', 'building', 'college', 'school', 'university', 'institute', 'engineering',
+    'temple', 'fort', 'palace', 'hospital', 'hotel', 'restaurant', 'cafe', 'store', 'shop',
+    'mart', 'station', 'junction', 'bridge', 'park', 'garden', 'market', 'tower', 'plaza'
+}
+
+def _normalize_text(text):
+    return re.sub(r'[^a-z0-9\s]+', ' ', str(text or '').lower()).strip()
+
+def _compact_text(text):
+    return re.sub(r'[^a-z0-9]+', '', str(text or '').lower())
+
+def _distinctive_tokens(text):
+    return [t for t in _normalize_text(text).split() if t and t not in GENERIC_PLACE_WORDS]
+
+def _validate_with_google_places_list(query_text, max_results=5):
+    """Validate candidate places using Google Places API (New) text search."""
     places_key = get_google_places_api_key()
     if not places_key or not query_text:
-        return None
+        return []
     try:
         req = urllib.request.Request(
             "https://places.googleapis.com/v1/places:searchText",
-            data=json.dumps({"textQuery": query_text, "maxResultCount": 1}).encode('utf-8'),
+            data=json.dumps({"textQuery": query_text, "maxResultCount": max_results}).encode('utf-8'),
             headers={
                 "Content-Type": "application/json",
                 "X-Goog-Api-Key": places_key,
-                "X-Goog-FieldMask": "places.displayName,places.formattedAddress,places.location,places.addressComponents"
+                "X-Goog-FieldMask": "places.displayName,places.formattedAddress,places.location,places.addressComponents,places.types"
             },
             method="POST"
         )
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        with urllib.request.urlopen(req, timeout=4) as resp:
             if resp.status == 200:
                 data = json.loads(resp.read().decode('utf-8'))
-                places = data.get("places") or []
-                if places:
-                    p = places[0]
+                out = []
+                for p in (data.get("places") or []):
                     loc = p.get("location") or {}
                     lat = loc.get("latitude")
                     lon = loc.get("longitude")
-                    if lat is not None and lon is not None:
-                        city, state, country = _parse_google_address_components(p.get("addressComponents"))
-                        display_name = (p.get("displayName") or {}).get("text", "")
-                        return {
-                            "validated": True,
-                            "latitude": round(float(lat), 6),
-                            "longitude": round(float(lon), 6),
-                            "place_name": display_name,
-                            "formatted_address": p.get("formattedAddress", ""),
-                            "city": city,
-                            "state": state,
-                            "country": country,
-                            "provider": "Google Places API"
-                        }
+                    if lat is None or lon is None:
+                        continue
+                    city, state, country = _parse_google_address_components(p.get("addressComponents"))
+                    display_name = (p.get("displayName") or {}).get("text", "")
+                    out.append({
+                        "validated": True,
+                        "latitude": round(float(lat), 6),
+                        "longitude": round(float(lon), 6),
+                        "place_name": display_name,
+                        "formatted_address": p.get("formattedAddress", ""),
+                        "city": city,
+                        "state": state,
+                        "country": country,
+                        "types": p.get("types") or [],
+                        "provider": "Google Places API"
+                    })
+                return out
     except urllib.error.HTTPError as he:
         err_body = he.read().decode('utf-8', errors='ignore')
         sys.stderr.write(f"Google Places API validation notice ({he.code}): {err_body[:180]}\n")
     except Exception as e:
         sys.stderr.write(f"Google Places validation error: {e}\n")
-    return None
+    return []
 
-def forward_geocode_google(query_text):
-    """Validate and geocode a candidate place name using Google Maps Geocoding API."""
+def validate_with_google_places(query_text):
+    """Validate a single candidate place using Google Places API (New) text search."""
+    matches = _validate_with_google_places_list(query_text, max_results=1)
+    return matches[0] if matches else None
+
+def _forward_geocode_google_list(query_text, max_results=5):
+    """Validate and geocode candidate places using Google Maps Geocoding API."""
     maps_key = get_google_maps_api_key()
     if not maps_key or not query_text:
-        return None
+        return []
     try:
         encoded_q = urllib.parse.quote(query_text)
         url = f"https://maps.googleapis.com/maps/api/geocode/json?address={encoded_q}&key={maps_key}"
         req = urllib.request.Request(url, headers={'User-Agent': 'GeoVision-AI-Backend/3.1'})
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        with urllib.request.urlopen(req, timeout=4) as resp:
             if resp.status == 200:
                 data = json.loads(resp.read().decode('utf-8'))
-                if data.get('status') == 'OK' and data.get('results'):
-                    res = data['results'][0]
-                    loc = (res.get('geometry') or {}).get('location') or {}
-                    lat = loc.get('lat')
-                    lon = loc.get('lng')
-                    if lat is not None and lon is not None:
+                status = data.get('status')
+                if status == 'OK' and data.get('results'):
+                    out = []
+                    for res in data['results'][:max_results]:
+                        loc = (res.get('geometry') or {}).get('location') or {}
+                        lat = loc.get('lat')
+                        lon = loc.get('lng')
+                        if lat is None or lon is None:
+                            continue
                         city, state, country = _parse_google_address_components(res.get('address_components'))
-                        return {
+                        addr_comps = res.get('address_components') or []
+                        primary_name = addr_comps[0].get('long_name', '') if addr_comps else ''
+                        out.append({
                             "validated": True,
                             "latitude": round(float(lat), 6),
                             "longitude": round(float(lon), 6),
-                            "place_name": "",
+                            "place_name": primary_name,
                             "formatted_address": res.get('formatted_address', ''),
                             "city": city,
                             "state": state,
                             "country": country,
+                            "types": res.get('types') or [],
                             "provider": "Google Maps Geocoding API"
-                        }
+                        })
+                    return out
+                if status not in ('OK', 'ZERO_RESULTS'):
+                    sys.stderr.write(f"Google Geocoding notice ({status}): {data.get('error_message', '')[:180]}\n")
     except Exception as e:
         sys.stderr.write(f"Google forward geocode error: {e}\n")
-    return None
+    return []
 
-def forward_geocode_nominatim(query_text):
-    """Fallback forward geocoding via OpenStreetMap Nominatim when Google APIs are unavailable/restricted."""
+def forward_geocode_google(query_text):
+    """Validate and geocode a single candidate place using Google Maps Geocoding API."""
+    matches = _forward_geocode_google_list(query_text, max_results=1)
+    return matches[0] if matches else None
+
+def _forward_geocode_nominatim_list(query_text, max_results=5):
+    """Fallback forward geocoding via OpenStreetMap Nominatim returning top candidate matches."""
     if not query_text:
-        return None
+        return []
     try:
         encoded_q = urllib.parse.quote(query_text)
-        url = f"https://nominatim.openstreetmap.org/search?q={encoded_q}&format=jsonv2&addressdetails=1&limit=1"
+        url = f"https://nominatim.openstreetmap.org/search?q={encoded_q}&format=jsonv2&addressdetails=1&limit={max_results}"
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
             'Accept-Language': 'en',
             'Referer': 'https://www.openstreetmap.org/'
         }
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        with urllib.request.urlopen(req, timeout=4) as resp:
             if resp.status == 200:
                 results = json.loads(resp.read().decode('utf-8'))
-                if isinstance(results, list) and results:
-                    r0 = results[0]
-                    lat = r0.get('lat')
-                    lon = r0.get('lon')
-                    if lat is not None and lon is not None:
+                out = []
+                if isinstance(results, list):
+                    for r0 in results:
+                        lat = r0.get('lat')
+                        lon = r0.get('lon')
+                        if lat is None or lon is None:
+                            continue
                         addr = r0.get('address') or {}
                         city = addr.get('city') or addr.get('town') or addr.get('village') or addr.get('state_district') or ''
                         state = addr.get('state') or addr.get('region') or ''
                         country = addr.get('country') or ''
-                        return {
+                        r_type = r0.get('type') or r0.get('category') or ''
+                        out.append({
                             "validated": True,
                             "latitude": round(float(lat), 6),
                             "longitude": round(float(lon), 6),
@@ -855,11 +897,18 @@ def forward_geocode_nominatim(query_text):
                             "city": city,
                             "state": state,
                             "country": country,
+                            "types": [r_type] if r_type else [],
                             "provider": "OpenStreetMap Nominatim"
-                        }
+                        })
+                return out
     except Exception as e:
         sys.stderr.write(f"Nominatim forward geocode notice: {e}\n")
-    return None
+    return []
+
+def forward_geocode_nominatim(query_text):
+    """Fallback single forward geocode via OpenStreetMap Nominatim."""
+    matches = _forward_geocode_nominatim_list(query_text, max_results=1)
+    return matches[0] if matches else None
 
 def _region_alignment_ok(expected_state, expected_country, actual_state, actual_country):
     """Verify geocoded country/state does not conflict with an explicit AI identification."""
@@ -873,65 +922,229 @@ def _region_alignment_ok(expected_state, expected_country, actual_state, actual_
         return False
     return True
 
+def _score_candidate_match(geocoded, candidate, visible_text=None, city_explicitly_visible=False):
+    """
+    Compare a geocoded place against the candidate and extracted visual clues.
+    Prevents treating unrelated geocoder results (e.g., matching 'Forum Fiza Mall' for 'U-Mall') as verified proof.
+    Returns (score: float, reason: str). Score == 0 means rejected mismatch.
+    """
+    if not geocoded or not candidate:
+        return 0.0, "Missing candidate or geocoding data."
+
+    cand_name = str(candidate.get('landmark') or candidate.get('name') or candidate.get('location_name') or '').strip()
+    cand_city = str(candidate.get('city') or '').strip()
+    cand_state = str(candidate.get('state') or '').strip()
+    cand_country = str(candidate.get('country') or '').strip()
+
+    act_name = str(geocoded.get('place_name') or '').strip()
+    act_addr = str(geocoded.get('formatted_address') or '').strip()
+    act_city = str(geocoded.get('city') or '').strip()
+    act_state = str(geocoded.get('state') or '').strip()
+    act_country = str(geocoded.get('country') or '').strip()
+    act_types = {str(t).lower() for t in (geocoded.get('types') or [])}
+
+    if not _region_alignment_ok(cand_state, cand_country, act_state, act_country):
+        return 0.0, f"Region mismatch ('{act_state}, {act_country}' != '{cand_state}, {cand_country}')."
+
+    # If the city name was literally readable on signage/text in the image, enforce city consistency
+    if city_explicitly_visible and cand_city and act_city:
+        nc, ac = _normalize_text(cand_city), _normalize_text(act_city)
+        if nc not in ac and ac not in nc and nc not in _normalize_text(act_addr):
+            return 0.0, f"City printed in image ('{cand_city}') conflicts with geocoded city ('{act_city}')."
+
+    haystack_norm = f"{_normalize_text(act_name)} {_normalize_text(act_addr)}"
+    haystack_compact = _compact_text(f"{act_name} {act_addr}")
+    haystack_tokens = set(haystack_norm.split())
+
+    city_norm = _normalize_text(cand_city)
+    name_norm = _normalize_text(cand_name)
+    has_specific_place = bool(name_norm and name_norm != city_norm)
+
+    score = 0.0
+    match_reasons = []
+
+    if has_specific_place:
+        name_compact = _compact_text(cand_name)
+        distinctive = _distinctive_tokens(cand_name)
+        name_words_only = set(name_norm.split()) - set(city_norm.split())
+        phrase_hit = len(name_compact) >= 3 and name_compact in haystack_compact
+
+        # Reject generic locality centers when we searched for a specific POI/building
+        is_pure_locality = (
+            bool(act_types & {'locality', 'administrative', 'administrative_area_level_2'})
+            and not bool(act_types & {'point_of_interest', 'establishment', 'premise', 'university', 'mall', 'shopping_mall', 'tourist_attraction', 'temple', 'hindu_temple', 'place_of_worship'})
+            and not phrase_hit
+        )
+        if is_pure_locality:
+            return 0.0, f"Geocoder returned administrative locality ('{act_name or act_city}') rather than landmark '{cand_name}'."
+
+        if phrase_hit:
+            score += 48.0
+            match_reasons.append(f"Name match '{act_name or cand_name}'")
+        elif distinctive:
+            matched_distinct = [t for t in distinctive if t in haystack_tokens]
+            ratio = len(matched_distinct) / len(distinctive)
+            if not matched_distinct or (len(distinctive) > 1 and ratio < 0.5):
+                return 0.0, f"Geocoded result '{act_name or act_addr[:48]}' did not match landmark name '{cand_name}'."
+            score += 38.0 * ratio
+            match_reasons.append(f"Keyword match ({', '.join(matched_distinct)})")
+        else:
+            # Generic-only landmark phrase like 'City Mall' -> require word-level sequence + city agreement
+            if name_norm not in haystack_norm:
+                return 0.0, f"Generic landmark phrase '{cand_name}' missing in '{act_name or act_addr[:48]}'."
+            if cand_city and act_city and _normalize_text(cand_city) not in _normalize_text(act_addr):
+                return 0.0, f"Generic landmark '{cand_name}' matched wrong city '{act_city}'."
+            score += 30.0
+            match_reasons.append(f"Phrase match '{cand_name}'")
+    else:
+        return 0.0, "Candidate lacks a specific landmark or venue name to verify."
+
+    # Visual text clues bonus (checking literal OCR tokens against address)
+    if visible_text:
+        matched_clues = 0
+        for clue in visible_text:
+            clue_compact = _compact_text(clue)
+            if len(clue_compact) >= 4 and clue_compact in haystack_compact:
+                matched_clues += 1
+        if matched_clues > 0:
+            score += min(matched_clues * 8.0, 16.0)
+            match_reasons.append(f"{matched_clues} visible text clue(s) confirmed in address")
+
+    # City/state/country corroboration
+    if cand_city and act_city and (_normalize_text(cand_city) in _normalize_text(act_city) or _normalize_text(act_city) in _normalize_text(cand_city)):
+        score += 14.0
+        match_reasons.append(f"City confirmed ({act_city})")
+    elif cand_city and act_city:
+        # Unbiased cross-city correction within same state/country
+        score += 4.0
+        match_reasons.append(f"Located in {act_city} (overriding uncertain city guess)")
+
+    if cand_state and act_state:
+        score += 8.0
+    if cand_country and act_country:
+        score += 6.0
+
+    # Provider weight: Google Places/Geocoding higher trust than OSM Nominatim
+    prov = geocoded.get('provider', '')
+    if 'Google' in prov:
+        score += 12.0
+        match_reasons.append(f"Verified via {prov}")
+    else:
+        score += 4.0
+        match_reasons.append(f"Matched via {prov}")
+
+    return round(min(score, 98.0), 1), "; ".join(match_reasons)
+
+def verify_and_rank_candidates(candidates, visible_text=None, city_explicitly_visible=False):
+    """
+    Evaluate multiple AI candidate places + unbiased regional queries across
+    Google Places API, Google Maps Geocoding API, and OpenStreetMap Nominatim.
+    Compares returned geocoded names/addresses against visual evidence before returning coordinates.
+    """
+    best = None
+    rejected_notes = []
+    query_cache = {}
+
+    def fetch_for_query(q):
+        if q in query_cache:
+            return query_cache[q]
+        results = []
+        g_places = _validate_with_google_places_list(q, max_results=5)
+        if g_places:
+            results.extend(g_places)
+        g_geo = _forward_geocode_google_list(q, max_results=5)
+        if g_geo:
+            results.extend(g_geo)
+        if not results:
+            results.extend(_forward_geocode_nominatim_list(q, max_results=5))
+        query_cache[q] = results
+        return results
+
+    seen_queries = set()
+    for cand in candidates:
+        cand_name = str(cand.get('landmark') or cand.get('name') or cand.get('location_name') or '').strip()
+        cand_city = str(cand.get('city') or '').strip()
+        cand_state = str(cand.get('state') or '').strip()
+        cand_country = str(cand.get('country') or '').strip()
+        if not cand_name:
+            continue
+
+        queries = []
+        specific_parts = [p for p in [cand_name, cand_city, cand_state, cand_country] if p]
+        queries.append((", ".join(specific_parts), True))
+
+        # If city was NOT explicitly printed on signage, also test unbiased state/country query
+        if not city_explicitly_visible and cand_city and (cand_state or cand_country):
+            unbiased_parts = [p for p in [cand_name, cand_state, cand_country] if p]
+            queries.append((", ".join(unbiased_parts), False))
+
+        for q, was_city_specific in queries:
+            if not q or q.lower() in seen_queries:
+                continue
+            seen_queries.add(q.lower())
+
+            geo_results = fetch_for_query(q)
+            for geo in geo_results:
+                match_score, reason = _score_candidate_match(
+                    geo,
+                    cand,
+                    visible_text=visible_text,
+                    city_explicitly_visible=city_explicitly_visible
+                )
+                if match_score >= 48.0:
+                    cand_conf = float(cand.get('confidence') or 75.0)
+                    google_verified = 'Google' in geo.get('provider', '')
+                    combined = match_score + (0.25 * min(cand_conf, 95.0)) + (4.0 if was_city_specific else 0.0)
+                    candidate_entry = {
+                        "validated": True,
+                        "latitude": geo["latitude"],
+                        "longitude": geo["longitude"],
+                        "place_name": geo.get("place_name") or cand_name,
+                        "formatted_address": geo.get("formatted_address", ""),
+                        "city": geo.get("city") or cand_city,
+                        "state": geo.get("state") or cand_state,
+                        "country": geo.get("country") or cand_country,
+                        "provider": geo.get("provider", "Geocoding Validation"),
+                        "match_precision": "exact_place",
+                        "google_verified": google_verified,
+                        "evidence_score": match_score,
+                        "combined_rank": combined,
+                        "match_reason": reason,
+                        "candidate": cand
+                    }
+                    if not best or candidate_entry["combined_rank"] > best["combined_rank"]:
+                        best = candidate_entry
+                elif reason:
+                    rejected_notes.append(f"{q}: {reason}")
+
+    # Enrich winning Google Places result with reverse geocoding address if needed
+    if best and best.get("provider") == "Google Places API":
+        geo_rev = reverse_geocode(best["latitude"], best["longitude"])
+        if geo_rev:
+            best["formatted_address"] = geo_rev.get("address") or best["formatted_address"]
+            best["city"] = best["city"] or geo_rev.get("city", "")
+            best["state"] = best["state"] or geo_rev.get("state", "")
+            best["country"] = best["country"] or geo_rev.get("country", "")
+            if geo_rev.get("provider") == "Google Maps Geocoding API":
+                best["provider"] = "Google Places & Geocoding API"
+
+    return best, rejected_notes[:5]
+
 def validate_candidate_place(location_name='', landmark='', city='', state='', country=''):
     """
-    Independently validate an AI-identified candidate place using:
-    1. Google Places API (New) to verify landmark & retrieve coordinates
-    2. Google Geocoding API to retrieve address details / validate coordinates
-    3. OpenStreetMap Nominatim fallback if Google keys have console restrictions
-    Distinguishes exact place verification from city-level fallback and never invents coordinates.
+    Validate a single candidate place using verify_and_rank_candidates
+    so strict name and visual-evidence matching also applies to /api/validate-place.
     """
-    primary_parts = []
-    for part in [landmark or location_name, city, state, country]:
-        p = str(part or '').strip()
-        if p and p.lower() not in [x.lower() for x in primary_parts]:
-            primary_parts.append(p)
-
-    city_clean = str(city or '').strip().lower()
-    place_clean = str(landmark or location_name or '').strip().lower()
-    has_specific_place = bool(place_clean and place_clean != city_clean)
-
-    query_plan = []
-    if primary_parts:
-        query_plan.append((", ".join(primary_parts), "exact_place" if has_specific_place else "city_fallback"))
-
-    fallback_parts = [p for p in [city, state, country] if p and str(p).strip()]
-    fallback_query = ", ".join(fallback_parts)
-    if fallback_parts and all(q != fallback_query for q, _ in query_plan):
-        query_plan.append((fallback_query, "city_fallback"))
-
-    for q, match_precision in query_plan:
-        # 1. Try Google Places API first
-        places_res = validate_with_google_places(q)
-        if places_res:
-            geo_rev = reverse_geocode(places_res["latitude"], places_res["longitude"])
-            if geo_rev:
-                places_res["formatted_address"] = geo_rev.get("address") or places_res["formatted_address"]
-                places_res["city"] = places_res["city"] or geo_rev.get("city", "")
-                places_res["state"] = places_res["state"] or geo_rev.get("state", "")
-                places_res["country"] = places_res["country"] or geo_rev.get("country", "")
-                if geo_rev.get("provider") == "Google Maps Geocoding API":
-                    places_res["provider"] = "Google Places & Geocoding API"
-            if _region_alignment_ok(state, country, places_res.get("state"), places_res.get("country")):
-                places_res["match_precision"] = match_precision
-                places_res["google_verified"] = (match_precision == "exact_place")
-                return places_res
-
-        # 2. Try Google Maps Forward Geocoding API
-        geo_res = forward_geocode_google(q)
-        if geo_res and _region_alignment_ok(state, country, geo_res.get("state"), geo_res.get("country")):
-            geo_res["match_precision"] = match_precision
-            geo_res["google_verified"] = (match_precision == "exact_place")
-            return geo_res
-
-        # 3. Fallback to OpenStreetMap Nominatim forward search
-        osm_res = forward_geocode_nominatim(q)
-        if osm_res and _region_alignment_ok(state, country, osm_res.get("state"), osm_res.get("country")):
-            osm_res["match_precision"] = match_precision
-            osm_res["google_verified"] = False
-            return osm_res
-
-    return None
+    cand = {
+        "name": location_name or landmark,
+        "landmark": landmark or location_name,
+        "city": city,
+        "state": state,
+        "country": country,
+        "confidence": 75
+    }
+    best, _ = verify_and_rank_candidates([cand], visible_text=[landmark or location_name], city_explicitly_visible=False)
+    return best
 
 def call_gemini_vision(image_bytes, mime_type, api_key):
     """
@@ -942,9 +1155,9 @@ def call_gemini_vision(image_bytes, mime_type, api_key):
     independent Google Places & Geocoding validation.
     """
     models = [
-        "gemini-3.1-flash-lite-preview",
+        "gemini-3-flash-preview",
         "gemini-flash-latest",
-        "gemini-3-flash-preview"
+        "gemini-3.1-flash-lite-preview"
     ]
     custom_model = os.environ.get('GEMINI_MODEL', '').strip()
     if custom_model:
@@ -963,15 +1176,18 @@ def call_gemini_vision(image_bytes, mime_type, api_key):
         "- Terrain & vegetation (Himalayas, Western Ghats, Thar Desert, backwaters, tea gardens, islands)\n"
         "- Signage, vehicle plates, road markings, and scripts (Devanagari, Tamil, Telugu, Kannada, Malayalam, Bengali, Gujarati, Gurmukhi, Odia, Assamese, Urdu, English, etc.)\n\n"
         "STRICT RULES:\n"
-        "1. PAN-INDIA COVERAGE: Consider all 28 Indian States and 8 Union Territories equally (never restrict guesses to Bengaluru, Delhi, or Mumbai).\n"
-        "2. INDIA PRIORITY WITHOUT FORCING: Prioritize India for ambiguous clues compatible with India, but DO NOT force India if evidence points to another country.\n"
-        "3. NEVER INVENT COORDINATES: Always set latitude and longitude to null.\n"
-        "4. ALTERNATIVES: Include 2-4 plausible candidate places in alternative_matches if there is any ambiguity.\n\n"
+        "1. EXTRACT EXACT LITERAL TEXT FIRST: List exact shop names, mall names, college/building titles, road signs, PIN codes, district names, and non-English scripts actually visible in visible_text.\n"
+        "2. DO NOT FABRICATE CITY CERTAINTY: Set city_explicitly_visible=true ONLY if the city/town name itself is readable in the pixels OR the monument is unmistakable (e.g. Taj Mahal, Charminar). For regional shops/malls/buildings whose signage lacks a city name, set city_explicitly_visible=false and provide 3-5 candidate locations across plausible cities.\n"
+        "3. PAN-INDIA COVERAGE: Consider all 28 Indian States and 8 Union Territories equally without defaulting to Bengaluru, Delhi, or Mumbai.\n"
+        "4. INDIA PRIORITY WITHOUT FORCING: Prioritize India for ambiguous clues compatible with India, but DO NOT force India if evidence points elsewhere.\n"
+        "5. NEVER INVENT COORDINATES: Always set latitude and longitude to null.\n\n"
         "Respond with a STRICT JSON object only (no markdown fences):\n"
         "If uncertain or unidentifiable:\n"
         "{\n"
         '  "status": "uncertain",\n'
         '  "identified": false,\n'
+        '  "city_explicitly_visible": false,\n'
+        '  "visible_text": [],\n'
         '  "location_name": "Uncertain Location",\n'
         '  "landmark": "",\n'
         '  "city": "",\n'
@@ -984,23 +1200,26 @@ def call_gemini_vision(image_bytes, mime_type, api_key):
         '  "visual_evidence": ["Specific observation of what is visible and why it lacks geographic clues"],\n'
         '  "alternative_matches": []\n'
         "}\n\n"
-        "Or if a real-world place IS genuinely identifiable from visible evidence:\n"
+        "Or if a real-world place IS identifiable from visible evidence:\n"
         "{\n"
         '  "status": "identified",\n'
         '  "identified": true,\n'
+        '  "city_explicitly_visible": false,\n'
+        '  "visible_text": ["Exact readable text on signage or boards"],\n'
         '  "location_name": "Full place or landmark name",\n'
-        '  "landmark": "Specific landmark or structure name",\n'
-        '  "city": "City, town, or village name",\n'
+        '  "landmark": "Specific landmark, mall, college, or shop name",\n'
+        '  "city": "Most likely city, town, or village",\n'
         '  "state": "State or Union Territory / province name",\n'
         '  "country": "Country name",\n'
         '  "latitude": null,\n'
         '  "longitude": null,\n'
-        '  "confidence": 85,\n'
-        '  "reasoning": "Concise explanation of why these visual clues identify this place and how certain it is.",\n'
+        '  "confidence": 82,\n'
+        '  "reasoning": "Concise explanation of visual clues and any city ambiguity.",\n'
         '  "visual_evidence": ["Concrete clue visible directly in the image"],\n'
         '  "uncertainty_reason": "",\n'
         '  "alternative_matches": [\n'
-        '    {"name": "Candidate name", "landmark": "Landmark", "city": "City", "state": "State/UT", "country": "Country", "confidence": 65, "reason": "Why plausible"}\n'
+        '    {"name": "Candidate 1", "landmark": "Landmark", "city": "City A", "state": "State/UT", "country": "India", "confidence": 80, "reason": "Why plausible"},\n'
+        '    {"name": "Candidate 2", "landmark": "Landmark", "city": "City B", "state": "State/UT", "country": "India", "confidence": 72, "reason": "Why also plausible"}\n'
         '  ]\n'
         "}"
     )
@@ -1061,13 +1280,30 @@ def call_gemini_vision(image_bytes, mime_type, api_key):
                             country = str(model_json.get('country', '')).strip()
                             landmark = str(model_json.get('landmark', '')).strip()
                             loc_name = str(model_json.get('location_name', landmark or 'Identified Place')).strip()
+                            visible_text = [str(v).strip() for v in (model_json.get('visible_text') or []) if str(v).strip()]
+                            city_explicit = bool(model_json.get('city_explicitly_visible', False))
                             evidence = model_json.get('visual_evidence') or []
                             alternatives = model_json.get('alternative_matches') or []
                             reasoning = str(model_json.get('reasoning') or '').strip()
                             uncertainty_reason = str(model_json.get('uncertainty_reason') or model_json.get('message') or '').strip()
 
+                            # Build ordered multi-candidate verification list (primary + alternatives)
+                            primary_candidate = {
+                                "name": loc_name,
+                                "landmark": landmark or loc_name,
+                                "city": city,
+                                "state": state,
+                                "country": country,
+                                "confidence": confidence,
+                                "reason": reasoning
+                            }
+                            candidate_pool = [primary_candidate]
+                            for alt in alternatives:
+                                if isinstance(alt, dict) and (alt.get('landmark') or alt.get('name')):
+                                    candidate_pool.append(alt)
+
                             # Return explicit uncertain result when AI cannot reliably identify place
-                            if not is_identified or confidence < 55 or (not loc_name and not city and not state):
+                            if not is_identified or confidence < 50 or (not loc_name and not city and not state):
                                 return {
                                     "success": False,
                                     "status": "uncertain",
@@ -1080,10 +1316,13 @@ def call_gemini_vision(image_bytes, mime_type, api_key):
                                     "country": country,
                                     "latitude": None,
                                     "longitude": None,
-                                    "confidence": min(confidence, 54.0),
+                                    "confidence": min(confidence, 48.0),
                                     "verified": False,
                                     "is_estimate": True,
                                     "match_precision": "unverified",
+                                    "visible_text": visible_text,
+                                    "city_explicitly_visible": city_explicit,
+                                    "candidates": candidate_pool,
                                     "result_reason": uncertainty_reason or "Visual clues are insufficient to reliably determine an exact location.",
                                     "source_type": "AI_ESTIMATE",
                                     "verification_status": "AI_UNCERTAIN",
@@ -1092,25 +1331,24 @@ def call_gemini_vision(image_bytes, mime_type, api_key):
                                     "alternative_matches": alternatives
                                 }
 
-                            # Independently validate candidate place via Google Places & Geocoding APIs
-                            validated = validate_candidate_place(
-                                location_name=loc_name,
-                                landmark=landmark,
-                                city=city,
-                                state=state,
-                                country=country
+                            # Verify ALL candidates and compare geocoded names/addresses against visual evidence
+                            validated, verification_notes = verify_and_rank_candidates(
+                                candidate_pool,
+                                visible_text=visible_text,
+                                city_explicitly_visible=city_explicit
                             )
 
                             if validated:
                                 lat = validated["latitude"]
                                 lon = validated["longitude"]
-                                final_city = city or validated.get("city", "")
-                                final_state = state or validated.get("state", "")
-                                final_country = country or validated.get("country", "")
-                                region = ", ".join(filter(None, [final_city, final_state, final_country])) or loc_name
-                                address = validated.get("formatted_address") or f"{loc_name}, {region}"
+                                matched_cand = validated.get("candidate") or primary_candidate
+                                resolved_place = validated.get("place_name") or matched_cand.get("landmark") or loc_name
+                                final_city = validated.get("city") or matched_cand.get("city") or city
+                                final_state = validated.get("state") or matched_cand.get("state") or state
+                                final_country = validated.get("country") or matched_cand.get("country") or country
+                                region = ", ".join(filter(None, [final_city, final_state, final_country])) or resolved_place
+                                address = validated.get("formatted_address") or f"{resolved_place}, {region}"
 
-                                # Reject mismatch if AI claimed India but validated coords are outside India bounds
                                 within_india = is_within_india_bounds(lat, lon)
                                 if final_country.lower() == 'india' and not within_india:
                                     return {
@@ -1118,7 +1356,7 @@ def call_gemini_vision(image_bytes, mime_type, api_key):
                                         "status": "uncertain",
                                         "error": "BOUNDS_VALIDATION_MISMATCH",
                                         "message": "Candidate matched coordinates outside India's geographic bounds; returning uncertain result instead of a false location.",
-                                        "location_name": loc_name,
+                                        "location_name": resolved_place,
                                         "landmark": landmark,
                                         "city": final_city,
                                         "state": final_state,
@@ -1127,6 +1365,11 @@ def call_gemini_vision(image_bytes, mime_type, api_key):
                                         "longitude": None,
                                         "confidence": min(confidence, 45.0),
                                         "verified": False,
+                                        "is_estimate": True,
+                                        "match_precision": "unverified",
+                                        "visible_text": visible_text,
+                                        "candidates": candidate_pool,
+                                        "verification_notes": verification_notes,
                                         "source_type": "AI_ESTIMATE",
                                         "verification_status": "AI_UNCERTAIN",
                                         "visual_evidence": evidence,
@@ -1134,37 +1377,31 @@ def call_gemini_vision(image_bytes, mime_type, api_key):
                                         "alternative_matches": alternatives
                                     }
 
-                                match_precision = validated.get("match_precision", "exact_place")
                                 google_verified = bool(validated.get("google_verified"))
                                 provider_name = validated.get("provider", "Geocoding Validation")
+                                ev_score = float(validated.get("evidence_score", 60.0))
+                                cand_conf = float(matched_cand.get("confidence") or confidence)
 
-                                if match_precision == "city_fallback":
-                                    capped_conf = min(confidence, 65.0)
-                                    place_validated = False
-                                    verification_status = "UNVERIFIED_CITY_ESTIMATE"
-                                    reason_summary = reasoning or (
-                                        f"Estimate only: visual clues suggest '{loc_name}', but exact landmark coordinates could not be confirmed; showing city-level coordinates for {region}."
-                                    )
-                                elif not google_verified:
-                                    capped_conf = min(confidence, 85.0)
-                                    place_validated = True
-                                    verification_status = "AI_ESTIMATE_OSM_MATCH"
-                                    reason_summary = reasoning or (
-                                        f"Estimated from visual clues and matched via {provider_name} (unverified by Google Places/EXIF GPS)."
-                                    )
-                                else:
-                                    capped_conf = min(confidence, 95.0)
-                                    place_validated = True
+                                if google_verified:
+                                    calibrated_conf = round(min(max(0.55 * cand_conf + 0.42 * ev_score, 62.0), 94.0), 1)
                                     verification_status = "AI_ESTIMATE_VALIDATED_PLACE"
-                                    reason_summary = reasoning or (
-                                        f"Identified from visual clues and validated via {provider_name}."
+                                    reason_summary = (
+                                        f"{validated.get('match_reason')}. {reasoning or ''}"
+                                    ).strip()
+                                else:
+                                    calibrated_conf = round(min(max(0.50 * cand_conf + 0.35 * ev_score, 58.0), 82.0), 1)
+                                    verification_status = "AI_ESTIMATE_OSM_MATCH"
+                                    reason_summary = (
+                                        f"Name & clue match via {provider_name} ({validated.get('match_reason')}); unverified by Google Places/EXIF GPS."
                                     )
+
+                                display_name = resolved_place if (not final_city or final_city.lower() in resolved_place.lower()) else f"{resolved_place}, {final_city}"
 
                                 return {
                                     "success": True,
-                                    "status": "uncertain" if capped_conf < 55 else "identified",
-                                    "location_name": loc_name,
-                                    "landmark": landmark or validated.get("place_name") or loc_name,
+                                    "status": "identified",
+                                    "location_name": display_name,
+                                    "landmark": resolved_place,
                                     "city": final_city,
                                     "state": final_state,
                                     "country": final_country,
@@ -1174,15 +1411,19 @@ def call_gemini_vision(image_bytes, mime_type, api_key):
                                     "longitude": lon,
                                     "altitude": None,
                                     "within_india": within_india,
-                                    "confidence": round(capped_conf, 1),
+                                    "confidence": calibrated_conf,
                                     "verified": False,
                                     "is_estimate": True,
-                                    "match_precision": match_precision,
-                                    "place_validated": place_validated,
+                                    "match_precision": "exact_place",
+                                    "place_validated": True,
                                     "validation_provider": provider_name,
                                     "source_type": "AI_ESTIMATE",
                                     "verification_status": verification_status,
                                     "result_reason": reason_summary,
+                                    "visible_text": visible_text,
+                                    "city_explicitly_visible": city_explicit,
+                                    "candidates": candidate_pool,
+                                    "verification_notes": verification_notes,
                                     "method": f"Gemini Vision AI + {provider_name}",
                                     "model_used": model,
                                     "visual_evidence": evidence,
@@ -1190,13 +1431,15 @@ def call_gemini_vision(image_bytes, mime_type, api_key):
                                     "alternative_matches": alternatives
                                 }
 
-                            # Candidate identified by AI could not be independently supported with coordinates
+                            # No candidate passed visual-evidence + name verification -> return uncertain instead of inventing/wrong pin
                             region = ", ".join(filter(None, [city, state, country])) or loc_name
                             return {
                                 "success": False,
                                 "status": "uncertain",
-                                "error": "COORDINATES_UNVERIFIED",
-                                "message": f"AI identified '{loc_name}' ({region}), but independent Google Places/Geocoding validation could not confirm exact coordinates.",
+                                "error": "INSUFFICIENT_VERIFICATION",
+                                "message": (
+                                    f"Visual clues suggest '{loc_name}' ({region}), but independent Google Places/Geocoding could not verify a matching place with those clues. Returning uncertain result instead of guessing coordinates."
+                                ),
                                 "location_name": loc_name,
                                 "landmark": landmark,
                                 "city": city,
@@ -1205,14 +1448,18 @@ def call_gemini_vision(image_bytes, mime_type, api_key):
                                 "region": region,
                                 "latitude": None,
                                 "longitude": None,
-                                "confidence": min(confidence, 60.0),
+                                "confidence": min(confidence, 49.0),
                                 "verified": False,
                                 "is_estimate": True,
                                 "match_precision": "unverified",
                                 "place_validated": False,
                                 "source_type": "AI_ESTIMATE",
                                 "verification_status": "AI_UNCERTAIN",
-                                "result_reason": reasoning or f"AI identified '{loc_name}' ({region}), but independent validation could not confirm exact coordinates.",
+                                "result_reason": reasoning or "Geocoded candidates did not match the visible signage or landmark name in the photograph.",
+                                "visible_text": visible_text,
+                                "city_explicitly_visible": city_explicit,
+                                "candidates": candidate_pool,
+                                "verification_notes": verification_notes,
                                 "model_used": model,
                                 "visual_evidence": evidence,
                                 "visual_clues": evidence,
@@ -1505,7 +1752,7 @@ def analyze_image():
 
     status_code = 200
     if not ai_result.get('success'):
-        if ai_result.get('error') in ['LOCATION_NOT_FOUND', 'LOCATION_UNCERTAIN', 'COORDINATES_UNVERIFIED', 'BOUNDS_VALIDATION_MISMATCH']:
+        if ai_result.get('error') in ['LOCATION_NOT_FOUND', 'LOCATION_UNCERTAIN', 'COORDINATES_UNVERIFIED', 'INSUFFICIENT_VERIFICATION', 'BOUNDS_VALIDATION_MISMATCH']:
             status_code = 422
         elif ai_result.get('error') in ['INVALID_API_KEY', 'MISSING_VISION_API_KEY']:
             status_code = 401 if ai_result.get('error') == 'INVALID_API_KEY' else 503

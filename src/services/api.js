@@ -127,6 +127,213 @@ export async function reverseGeocode(latitude, longitude) {
 }
 
 /**
+ * Browser-side Google Maps Places & Geocoding cross-verification helper.
+ * Uses existing window.google.maps (VITE_GOOGLE_MAPS_API_KEY) when available,
+ * and strictly compares returned place names/addresses against visual evidence
+ * so an arbitrary geocoder result is never treated as proof.
+ */
+const GENERIC_PLACE_WORDS = new Set([
+  'the', 'a', 'an', 'of', 'in', 'at', 'on', 'and', 'for', 'to', 'near',
+  'road', 'street', 'st', 'rd', 'avenue', 'ave', 'lane', 'nagar', 'layout',
+  'cross', 'main', 'city', 'town', 'village', 'district', 'taluk', 'state',
+  'india', 'mall', 'center', 'centre', 'complex', 'building', 'college',
+  'school', 'university', 'institute', 'engineering', 'temple', 'fort',
+  'palace', 'hospital', 'hotel', 'restaurant', 'cafe', 'store', 'shop',
+  'mart', 'station', 'junction', 'bridge', 'park', 'garden', 'market', 'tower'
+])
+
+const normText = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9\s]+/g, ' ').trim()
+const compactText = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '')
+const distinctTokens = (s) => normText(s).split(/\s+/).filter((t) => t && !GENERIC_PLACE_WORDS.has(t))
+
+function parseGoogleAddrComponents(components) {
+  let city = '', state = '', country = ''
+  for (const c of (components || [])) {
+    const types = c.types || []
+    const val = c.long_name || ''
+    if (!val) continue
+    if (types.includes('locality')) city = val
+    else if (types.includes('administrative_area_level_2') && !city) city = val
+    else if (types.includes('administrative_area_level_1') && !state) state = val
+    else if (types.includes('country') && !country) country = val
+  }
+  return { city, state, country }
+}
+
+function scoreGoogleCandidateMatch(geo, cand, visibleText = [], cityExplicitlyVisible = false) {
+  const candName = String(cand?.landmark || cand?.name || cand?.location_name || '').trim()
+  const candCity = String(cand?.city || '').trim()
+  const candState = String(cand?.state || '').trim()
+  const candCountry = String(cand?.country || '').trim()
+
+  const expC = candCountry.toLowerCase()
+  const actC = (geo.country || '').toLowerCase()
+  if (expC && actC && !actC.includes(expC) && !expC.includes(actC)) return null
+
+  const expS = candState.toLowerCase()
+  const actS = (geo.state || '').toLowerCase()
+  if (expS && actS && !actS.includes(expS) && !expS.includes(actS)) return null
+
+  if (cityExplicitlyVisible && candCity && geo.city) {
+    const nc = normText(candCity)
+    const ac = normText(geo.city)
+    if (!ac.includes(nc) && !nc.includes(ac) && !normText(geo.formattedAddress).includes(nc)) {
+      return null
+    }
+  }
+
+  const hayNorm = `${normText(geo.placeName)} ${normText(geo.formattedAddress)}`
+  const hayCompact = compactText(`${geo.placeName} ${geo.formattedAddress}`)
+  const hayTokens = new Set(hayNorm.split(/\s+/))
+  const candCityNorm = normText(candCity)
+  const candNameNorm = normText(candName)
+
+  if (!candNameNorm || candNameNorm === candCityNorm) return null
+
+  const nameCompact = compactText(candName)
+  const distinctive = distinctTokens(candName)
+  const phraseHit = nameCompact.length >= 3 && hayCompact.includes(nameCompact)
+  const types = new Set((geo.types || []).map((t) => String(t).toLowerCase()))
+  const pureLocality =
+    (types.has('locality') || types.has('administrative_area_level_2')) &&
+    !types.has('point_of_interest') &&
+    !types.has('establishment') &&
+    !types.has('shopping_mall') &&
+    !types.has('university') &&
+    !phraseHit
+  if (pureLocality) return null
+
+  let score = 0
+  if (phraseHit) {
+    score += 50
+  } else if (distinctive.length > 0) {
+    const hits = distinctive.filter((t) => hayTokens.has(t))
+    const ratio = hits.length / distinctive.length
+    if (hits.length === 0 || (distinctive.length > 1 && ratio < 0.5)) return null
+    score += 40 * ratio
+  } else {
+    if (!hayNorm.includes(candNameNorm)) return null
+    if (candCity && geo.city && !normText(geo.formattedAddress).includes(candCityNorm)) return null
+    score += 32
+  }
+
+  let clueHits = 0
+  for (const clue of (visibleText || [])) {
+    const cc = compactText(clue)
+    if (cc.length >= 4 && hayCompact.includes(cc)) clueHits += 1
+  }
+  if (clueHits > 0) score += Math.min(clueHits * 8, 16)
+  if (candCity && geo.city && (normText(geo.city).includes(candCityNorm) || candCityNorm.includes(normText(geo.city)))) {
+    score += 14
+  } else if (candCity && geo.city) {
+    score += 4
+  }
+  if (candState && geo.state) score += 8
+  if (candCountry && geo.country) score += 6
+  score += 12 // Google verified bonus
+
+  if (score < 52) return null
+  return { ...geo, evidenceScore: Math.min(score, 98), matchedCandidate: cand }
+}
+
+async function verifyCandidatesWithGoogleMapsJS(candidates = [], visibleText = [], cityExplicitlyVisible = false) {
+  const gmaps = typeof window !== 'undefined' ? window.google?.maps : null
+  if (!gmaps || !Array.isArray(candidates) || candidates.length === 0) return null
+
+  const queryPlaces = (query) => new Promise((resolve) => {
+    try {
+      if (!gmaps.places?.PlacesService) return resolve([])
+      const svc = new gmaps.places.PlacesService(document.createElement('div'))
+      svc.textSearch({ query }, (results, status) => {
+        if (status !== gmaps.places.PlacesServiceStatus.OK || !Array.isArray(results)) {
+          return resolve([])
+        }
+        resolve(results.slice(0, 5).map((r) => {
+          const lat = r.geometry?.location?.lat?.()
+          const lng = r.geometry?.location?.lng?.()
+          if (typeof lat !== 'number' || typeof lng !== 'number') return null
+          const parts = (r.formatted_address || '').split(',').map((p) => p.trim())
+          return {
+            latitude: Number(lat.toFixed(6)),
+            longitude: Number(lng.toFixed(6)),
+            placeName: r.name || '',
+            formattedAddress: r.formatted_address || '',
+            city: parts.length >= 3 ? parts[parts.length - 3] : '',
+            state: parts.length >= 2 ? parts[parts.length - 2].replace(/\s+\d{5,6}$/, '') : '',
+            country: parts.length >= 1 ? parts[parts.length - 1] : '',
+            types: r.types || [],
+            provider: 'Google Places JS API'
+          }
+        }).filter(Boolean))
+      })
+    } catch {
+      resolve([])
+    }
+  })
+
+  const queryGeocoder = (query) => new Promise((resolve) => {
+    try {
+      if (!gmaps.Geocoder) return resolve([])
+      const geocoder = new gmaps.Geocoder()
+      geocoder.geocode({ address: query }, (results, status) => {
+        if (status !== 'OK' || !Array.isArray(results)) return resolve([])
+        resolve(results.slice(0, 5).map((r) => {
+          const lat = r.geometry?.location?.lat?.()
+          const lng = r.geometry?.location?.lng?.()
+          if (typeof lat !== 'number' || typeof lng !== 'number') return null
+          const parsed = parseGoogleAddrComponents(r.address_components)
+          return {
+            latitude: Number(lat.toFixed(6)),
+            longitude: Number(lng.toFixed(6)),
+            placeName: r.address_components?.[0]?.long_name || '',
+            formattedAddress: r.formatted_address || '',
+            city: parsed.city,
+            state: parsed.state,
+            country: parsed.country,
+            types: r.types || [],
+            provider: 'Google Maps Geocoder JS'
+          }
+        }).filter(Boolean))
+      })
+    } catch {
+      resolve([])
+    }
+  })
+
+  let best = null
+  const seen = new Set()
+  for (const cand of candidates) {
+    const name = String(cand?.landmark || cand?.name || cand?.location_name || '').trim()
+    const city = String(cand?.city || '').trim()
+    const state = String(cand?.state || '').trim()
+    const country = String(cand?.country || '').trim()
+    if (!name) continue
+
+    const queryVariants = [
+      [name, city, state, country].filter(Boolean).join(', '),
+      ...(!cityExplicitlyVisible && city && (state || country)
+        ? [[name, state, country].filter(Boolean).join(', ')]
+        : [])
+    ]
+
+    for (const q of queryVariants) {
+      if (!q || seen.has(q.toLowerCase())) continue
+      seen.add(q.toLowerCase())
+
+      const placesRes = await queryPlaces(q)
+      const geoRes = placesRes.length > 0 ? placesRes : await queryGeocoder(q)
+      for (const item of geoRes) {
+        const scored = scoreGoogleCandidateMatch(item, cand, visibleText, cityExplicitlyVisible)
+        if (scored && (!best || scored.evidenceScore > best.evidenceScore)) {
+          best = scored
+        }
+      }
+    }
+  }
+  return best
+}
+
+/**
  * Main analysis function:
  * Sends the uploaded image directly to the Flask API endpoint (`POST /api/analyze`).
  * The Flask backend handles:
@@ -188,6 +395,81 @@ export async function analyzeImageLocation(file, onStageUpdate) {
 
       // Handle non-200 or uncertain/unsuccessful responses from Flask without inventing coordinates
       if (!response.ok || !responseData.success) {
+        // If backend Google REST keys failed/returned INSUFFICIENT_VERIFICATION, try browser Google Places/Geocoder cross-check
+        const canCrossCheckGoogle =
+          (responseData.error === 'INSUFFICIENT_VERIFICATION' || responseData.error === 'COORDINATES_UNVERIFIED') &&
+          Array.isArray(responseData.candidates) &&
+          responseData.candidates.length > 0
+
+        if (canCrossCheckGoogle) {
+          const browserVerified = await verifyCandidatesWithGoogleMapsJS(
+            responseData.candidates,
+            responseData.visible_text || [],
+            Boolean(responseData.city_explicitly_visible)
+          )
+          if (browserVerified) {
+            const withinIndia =
+              browserVerified.latitude >= 6.4 &&
+              browserVerified.latitude <= 37.6 &&
+              browserVerified.longitude >= 68.0 &&
+              browserVerified.longitude <= 97.5
+            const matchedCand = browserVerified.matchedCandidate || {}
+            const candConf = Number(matchedCand.confidence || responseData.confidence || 76)
+            const calibratedConf = Math.min(Math.max(Math.round((0.55 * candConf + 0.42 * browserVerified.evidenceScore) * 10) / 10, 65), 94)
+            const finalCity = browserVerified.city || matchedCand.city || responseData.city || ''
+            const finalState = browserVerified.state || matchedCand.state || responseData.state || ''
+            const finalCountry = browserVerified.country || matchedCand.country || responseData.country || ''
+            const regionStr = [finalCity, finalState, finalCountry].filter(Boolean).join(', ')
+            const placeLabel = browserVerified.placeName || matchedCand.landmark || responseData.location_name || 'Identified Place'
+            const displayTitle = finalCity && !placeLabel.toLowerCase().includes(finalCity.toLowerCase())
+              ? `${placeLabel}, ${finalCity}`
+              : placeLabel
+
+            onStageUpdate?.({ stage: 5, label: 'Resolving Real-World Coordinates', detail: `Verified candidate via ${browserVerified.provider}...` })
+            return {
+              success: true,
+              status: 'identified',
+              source: 'BACKEND_NEURAL_MODEL',
+              sourceType: 'AI_ESTIMATE',
+              locationName: displayTitle,
+              landmark: placeLabel,
+              city: finalCity,
+              state: finalState,
+              country: finalCountry,
+              formattedAddress: browserVerified.formattedAddress || regionStr,
+              region: regionStr,
+              coordinates: {
+                latitude: browserVerified.latitude,
+                longitude: browserVerified.longitude,
+                altitude: null
+              },
+              withinIndia,
+              geographicClassification: withinIndia ? 'Within India Geographic Bounds' : 'Outside India Geographic Bounds',
+              exifStatus: responseData.exif_status || '',
+              exifMessage: responseData.exif_message || '',
+              placeValidated: true,
+              validationProvider: browserVerified.provider,
+              confidenceScore: calibratedConf,
+              verified: false,
+              isEstimate: true,
+              matchPrecision: 'exact_place',
+              verificationStatus: 'AI_ESTIMATE_VALIDATED_PLACE',
+              resultReason: `Matched visible place '${placeLabel}' via ${browserVerified.provider}. ${matchedCand.reason || responseData.result_reason || ''}`.trim(),
+              visibleText: responseData.visible_text || [],
+              verificationNotes: responseData.verification_notes || [],
+              detectionMethod: `Gemini Vision AI + ${browserVerified.provider}`,
+              visualClues: responseData.visual_evidence || responseData.visual_clues || [],
+              alternativeMatches: responseData.alternative_matches || [],
+              metadata: {
+                fileName: file.name,
+                fileSize: `${(file.size / 1024).toFixed(1)} KB`,
+                camera: clientExif?.camera || null,
+                dateTime: clientExif?.dateTime || null
+              }
+            }
+          }
+        }
+
         return {
           success: false,
           status: responseData.status || 'uncertain',
@@ -207,6 +489,8 @@ export async function analyzeImageLocation(file, onStageUpdate) {
           matchPrecision: responseData.match_precision || 'unverified',
           verificationStatus: responseData.verification_status || 'AI_UNCERTAIN',
           resultReason: responseData.result_reason || responseData.message || '',
+          visibleText: responseData.visible_text || [],
+          verificationNotes: responseData.verification_notes || [],
           sourceType: responseData.source_type || 'AI_ESTIMATE',
           exifStatus: responseData.exif_status || null,
           exifMessage: responseData.exif_message || null,
@@ -268,6 +552,8 @@ export async function analyzeImageLocation(file, onStageUpdate) {
         matchPrecision: responseData.match_precision || (responseData.verified ? 'hardware_exif_gps' : 'exact_place'),
         verificationStatus: responseData.verification_status || (responseData.verified ? 'VERIFIED_HARDWARE_GPS' : 'AI_ESTIMATE_VALIDATED_PLACE'),
         resultReason: responseData.result_reason || '',
+        visibleText: responseData.visible_text || [],
+        verificationNotes: responseData.verification_notes || [],
         detectionMethod: responseData.method || (responseData.verified ? 'Direct Hardware Sensor GPS Extraction' : 'Gemini Vision AI + Validation'),
         visualClues: responseData.visual_evidence || responseData.visual_clues || [],
         alternativeMatches: responseData.alternative_matches || [],
