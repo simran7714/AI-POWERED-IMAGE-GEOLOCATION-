@@ -154,6 +154,7 @@ export default function ImageAnalysis({
   }
 
   const handleSelectAlternativeCandidate = async (alt, idx) => {
+    if (analysisReport?.cityFilter) return
     setValidatingAltIdx(idx)
     setAltErrorMsg(null)
     const validated = await validateCandidatePlace(alt)
@@ -202,11 +203,13 @@ export default function ImageAnalysis({
 
   const fileInputRef = useRef(null)
   const persistentThumbnailRef = useRef(null)
+  const analysisRunIdRef = useRef(0)
 
   // Listen for historical item selection from History modal
   useEffect(() => {
     if (selectedHistoryItem) {
       setAnalysisReport(selectedHistoryItem)
+      setCityQuery(selectedHistoryItem.cityFilter || '')
       if (selectedHistoryItem.imagePreview) {
         setImagePreview(selectedHistoryItem.imagePreview)
       }
@@ -228,11 +231,10 @@ export default function ImageAnalysis({
   }, [imagePreview])
 
   const validateAndSetFile = (selectedFile) => {
-    setErrorMsg(null)
-    setAnalysisReport(null)
-    onAnalysisComplete(null)
-
     if (!selectedFile) return
+
+    onCancelAutoAdvance?.()
+    setErrorMsg(null)
 
     // Validate type
     if (!ACCEPTED_TYPES.includes(selectedFile.type)) {
@@ -244,6 +246,16 @@ export default function ImageAnalysis({
     if (selectedFile.size > MAX_FILE_SIZE_BYTES) {
       setErrorMsg(`File size (${(selectedFile.size / (1024 * 1024)).toFixed(1)} MB) exceeds the maximum limit of ${MAX_FILE_SIZE_MB} MB.`)
       return
+    }
+
+    analysisRunIdRef.current += 1
+    setIsAnalyzing(false)
+    setAnalysisReport(null)
+    setSelectedCityCandidateIdx(0)
+    onAnalysisComplete(null)
+
+    if (imagePreview && imagePreview.startsWith('blob:')) {
+      URL.revokeObjectURL(imagePreview)
     }
 
     // Create object URL preview
@@ -290,9 +302,12 @@ export default function ImageAnalysis({
     if (e.target.files && e.target.files.length > 0) {
       validateAndSetFile(e.target.files[0])
     }
+    e.target.value = ''
   }
 
   const handleRemoveImage = () => {
+    analysisRunIdRef.current += 1
+    setIsAnalyzing(false)
     if (imagePreview && imagePreview.startsWith('blob:')) {
       URL.revokeObjectURL(imagePreview)
     }
@@ -317,6 +332,7 @@ export default function ImageAnalysis({
     }
 
     const activeCity = String(cityOverride || '').trim()
+    const runId = ++analysisRunIdRef.current
     onCancelAutoAdvance?.()
     setIsAnalyzing(true)
     setErrorMsg(null)
@@ -328,11 +344,14 @@ export default function ImageAnalysis({
       const result = await analyzeImageLocation(
         file,
         (info) => {
+          if (analysisRunIdRef.current !== runId) return
           setCurrentStage(info.stage)
           setStageInfo(info)
         },
         activeCity ? { city: activeCity } : {}
       )
+
+      if (analysisRunIdRef.current !== runId) return
 
       // If successful (either via real EXIF GPS or real backend API)
       if (result.success) {
@@ -346,6 +365,8 @@ export default function ImageAnalysis({
         } catch (e) {
           console.warn('Persistent thumbnail generation error:', e)
         }
+
+        if (analysisRunIdRef.current !== runId) return
 
         saveAnalysisToHistory({
           imageName: file.name,
@@ -364,8 +385,9 @@ export default function ImageAnalysis({
           sourceType: result.sourceType,
           confidenceScore: result.confidenceScore,
           detectionMethod: result.detectionMethod,
+          cityFilter: activeCity || result.cityFilter || '',
           visualClues: result.visualClues,
-          alternativeMatches: result.alternativeMatches
+          alternativeMatches: activeCity ? [] : result.alternativeMatches
         })
         onAnalysisComplete(result)
       } else {
@@ -376,10 +398,13 @@ export default function ImageAnalysis({
         }
       }
     } catch (err) {
+      if (analysisRunIdRef.current !== runId) return
       console.error('Analysis failed:', err)
       setErrorMsg(`Analysis error: ${err.message || 'Unknown network error'}`)
     } finally {
-      setIsAnalyzing(false)
+      if (analysisRunIdRef.current === runId) {
+        setIsAnalyzing(false)
+      }
     }
   }
 
@@ -433,7 +458,15 @@ export default function ImageAnalysis({
           
           {/* UPLOAD & PREVIEW AREA (LEFT 7 COLUMNS) */}
           <div className="lg:col-span-7 space-y-6">
-            
+            {/* Persistent hidden file input so Replace Image and initial upload both stay mounted */}
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/jpeg,image/jpg,image/png,image/webp"
+              className="hidden"
+              onChange={handleFileInputChange}
+            />
+
             {/* If NO file uploaded yet: Show large drag-and-drop upload area */}
             {!file ? (
               <div
@@ -447,13 +480,6 @@ export default function ImageAnalysis({
                     : 'border-softgrey hover:border-sage dark:border-dark-border dark:hover:border-dark-sage bg-white/80 dark:bg-dark-graphite/60 hover:bg-cream/50 dark:hover:bg-dark-graphite'
                 } shadow-warm-sm hover:shadow-warm-md`}
               >
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept="image/jpeg,image/jpg,image/png,image/webp"
-                  className="hidden"
-                  onChange={handleFileInputChange}
-                />
 
                 {/* Upload Image Icon */}
                 <div className="w-20 h-20 rounded-2xl bg-cream dark:bg-dark-charcoal border border-softgrey dark:border-dark-border flex items-center justify-center text-sage dark:text-dark-sage mb-6 group-hover:scale-110 group-hover:bg-sage/20 transition-all shadow-xs">
@@ -631,8 +657,8 @@ export default function ImageAnalysis({
                         onCancelAutoAdvance?.()
                         fileInputRef.current?.click()
                       }}
-                      disabled={isAnalyzing}
-                      className="w-full sm:w-auto py-3.5 px-5 rounded-xl font-semibold text-sm border border-softgrey dark:border-dark-border bg-white dark:bg-dark-graphite text-charcoal dark:text-dark-warmwhite hover:bg-cream dark:hover:bg-dark-softblack transition-colors"
+                      title="Select a different image"
+                      className="w-full sm:w-auto py-3.5 px-5 rounded-xl font-semibold text-sm border border-softgrey dark:border-dark-border bg-white dark:bg-dark-graphite text-charcoal dark:text-dark-warmwhite hover:bg-cream dark:hover:bg-dark-softblack transition-colors cursor-pointer"
                     >
                       Replace Image
                     </button>
@@ -905,8 +931,8 @@ export default function ImageAnalysis({
                     </div>
                   )}
 
-                  {/* Alternative Candidate Locations */}
-                  {analysisReport.alternativeMatches && analysisReport.alternativeMatches.length > 0 && (
+                  {/* Alternative Candidate Locations (hidden when a city/area filter is active) */}
+                  {!analysisReport.cityFilter && analysisReport.alternativeMatches && analysisReport.alternativeMatches.length > 0 && (
                     <div className="space-y-2 pt-2 border-t border-softgrey/60 dark:border-dark-border">
                       <span className="text-xs font-semibold text-charcoal/70 dark:text-dark-warmwhite/70 block">
                         Alternative Candidate Locations (Click to Inspect on Map):
@@ -1004,7 +1030,7 @@ export default function ImageAnalysis({
 
                 <p className="text-sm font-medium text-charcoal/85 dark:text-dark-warmwhite/85 leading-relaxed">
                   {analysisReport.error === 'NO_CITY_MATCH'
-                    ? 'No reliable match found in this city'
+                    ? 'No reliable match found within the selected area.'
                     : (analysisReport.message || 'Location could not be reliably determined from EXIF GPS or visual evidence.')}
                 </p>
 
@@ -1014,7 +1040,7 @@ export default function ImageAnalysis({
                   </p>
                 )}
 
-                {analysisReport.alternativeMatches && analysisReport.alternativeMatches.length > 0 && (
+                {!analysisReport.cityFilter && analysisReport.alternativeMatches && analysisReport.alternativeMatches.length > 0 && (
                   <div className="space-y-2 pt-2 border-t border-softgrey/60 dark:border-dark-border">
                     <span className="text-xs font-semibold text-charcoal/70 dark:text-dark-warmwhite/70 block">
                       Possible Candidate Locations (Select to Verify & Map):
@@ -1053,7 +1079,7 @@ export default function ImageAnalysis({
                   </div>
                 )}
 
-                {analysisReport.verificationNotes && analysisReport.verificationNotes.length > 0 && (
+                {analysisReport.error !== 'NO_CITY_MATCH' && analysisReport.verificationNotes && analysisReport.verificationNotes.length > 0 && (
                   <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-[11px] text-charcoal/75 dark:text-dark-warmwhite/75 space-y-1">
                     <span className="font-bold block text-charcoal dark:text-dark-warmwhite">Verification Checks:</span>
                     {analysisReport.verificationNotes.slice(0, 3).map((note, idx) => (

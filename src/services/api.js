@@ -278,23 +278,214 @@ const CITY_SPELLING_EQUIV = [
   ['puducherry', 'pondicherry'], ['vadodara', 'baroda']
 ]
 
-function cityMatchesJS(cityFilter, geo) {
-  if (!cityFilter || !geo) return true
-  const norm = normText(cityFilter)
-  if (!norm) return true
-  const variants = new Set([norm])
+function haversineKmJS(lat1, lng1, lat2, lng2) {
+  const R = 6371.0
+  const rad = (d) => (Number(d) * Math.PI) / 180
+  const p1 = rad(lat1)
+  const p2 = rad(lat2)
+  const dp = rad(lat2 - lat1)
+  const dl = rad(lng2 - lng1)
+  const a = Math.sin(dp / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)))
+}
+
+function getAreaVariantsJS(areaText) {
+  const raw = String(areaText || '').trim()
+  if (!raw) return []
+  const primary = raw.split(',')[0].trim()
+  const stripped = primary.replace(/\b(city|town|district|taluk|tehsil|municipality|municipal|corporation|urban|rural|subdivision)\b/gi, ' ').trim()
+  const variants = new Set([normText(raw), normText(primary), normText(stripped)].filter(Boolean))
   for (const grp of CITY_SPELLING_EQUIV) {
-    if (grp.includes(norm) || grp.some((g) => norm.split(/\s+/).includes(g))) {
-      grp.forEach((g) => variants.add(g))
+    for (const base of [...variants]) {
+      if (grp.includes(base) || grp.some((g) => base.split(/\s+/).includes(g))) {
+        grp.forEach((g) => variants.add(g))
+      }
     }
   }
+  return [...variants].sort((a, b) => b.length - a.length)
+}
+
+function cityMatchesJS(cityFilter, geo, areaBoundary = null) {
+  if (!cityFilter || !geo) return true
+  const variants = new Set(getAreaVariantsJS(cityFilter))
+  if (Array.isArray(areaBoundary?.localityNames)) {
+    areaBoundary.localityNames.forEach((v) => v && variants.add(v))
+  }
+  if (variants.size === 0) return true
   const hay = normText(`${geo.city || ''} ${geo.formattedAddress || ''}`)
+  if (!hay) return false
   return [...variants].some((v) => new RegExp(`\\b${v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(hay))
+}
+
+function extractGoogleBoundsJS(geom) {
+  const box = geom?.bounds || geom?.viewport
+  if (!box) return null
+  try {
+    const sw = typeof box.getSouthWest === 'function' ? box.getSouthWest() : box.southwest
+    const ne = typeof box.getNorthEast === 'function' ? box.getNorthEast() : box.northeast
+    const south = typeof sw?.lat === 'function' ? sw.lat() : sw?.lat
+    const west = typeof sw?.lng === 'function' ? sw.lng() : sw?.lng
+    const north = typeof ne?.lat === 'function' ? ne.lat() : ne?.lat
+    const east = typeof ne?.lng === 'function' ? ne.lng() : ne?.lng
+    if ([south, west, north, east].every((v) => typeof v === 'number' && Number.isFinite(v))) {
+      return {
+        south: Math.min(south, north),
+        north: Math.max(south, north),
+        west: Math.min(west, east),
+        east: Math.max(west, east),
+        gmapsBounds: typeof box.getSouthWest === 'function' ? box : null
+      }
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
+const areaBoundaryCacheJS = new Map()
+
+async function resolveAreaBoundaryJS(areaQuery, gmaps) {
+  const raw = String(areaQuery || '').trim()
+  if (!raw || !gmaps?.Geocoder) return null
+  const cacheKey = raw.toLowerCase()
+  if (areaBoundaryCacheJS.has(cacheKey)) return areaBoundaryCacheJS.get(cacheKey)
+
+  const results = await new Promise((resolve) => {
+    try {
+      const geocoder = new gmaps.Geocoder()
+      geocoder.geocode({ address: raw }, (res, status) => {
+        if (status === 'OK' && Array.isArray(res)) return resolve(res)
+        resolve([])
+      })
+    } catch {
+      resolve([])
+    }
+  })
+  if (!results.length) return null
+
+  const variants = new Set(getAreaVariantsJS(raw))
+  const wantsDistrict = /\b(district|taluk|tehsil|county|mandal)\b/i.test(raw)
+  const areaTypes = new Set([
+    'locality', 'administrative_area_level_2', 'administrative_area_level_3', 'sublocality',
+    'postal_town', 'political', 'neighborhood'
+  ])
+  const districtTypes = new Set(['administrative_area_level_2', 'district'])
+  const settlementTypes = new Set(['locality', 'postal_town'])
+
+  let best = null
+  let bestScore = -1e9
+  for (const r of results.slice(0, 5)) {
+    const types = new Set((r.types || []).map((t) => String(t).toLowerCase()))
+    if ((types.has('country') || types.has('continent')) && ![...types].some((t) => areaTypes.has(t))) {
+      continue
+    }
+    let score = 0
+    const parsedBounds = extractGoogleBoundsJS(r.geometry)
+    if (parsedBounds) score += 30
+    if ([...types].some((t) => areaTypes.has(t))) score += 25
+    else score -= 15
+    if (wantsDistrict && [...types].some((t) => districtTypes.has(t))) score += 14
+    else if (!wantsDistrict && [...types].some((t) => settlementTypes.has(t))) score += 10
+
+    const parsedAddr = parseGoogleAddrComponents(r.address_components)
+    const primaryNorm = normText(r.address_components?.[0]?.long_name || parsedAddr.city || '')
+    if (variants.has(primaryNorm) || [...variants].some((v) => primaryNorm.includes(v))) score += 22
+    if (score > bestScore) {
+      bestScore = score
+      best = { r, parsedBounds, parsedAddr }
+    }
+  }
+  if (!best) return null
+
+  const cLat = best.r.geometry?.location?.lat?.()
+  const cLng = best.r.geometry?.location?.lng?.()
+  if (typeof cLat !== 'number' || typeof cLng !== 'number') return null
+
+  const b = best.parsedBounds || {
+    south: cLat - 0.06,
+    north: cLat + 0.06,
+    west: cLng - 0.06,
+    east: cLng + 0.06,
+    gmapsBounds: null
+  }
+  const latSpan = b.north - b.south
+  const lngSpan = b.east - b.west
+  const isPointBox = latSpan < 0.08 && lngSpan < 0.08
+  const effBounds = {
+    south: isPointBox ? Math.min(b.south, cLat - 0.075) : b.south - 0.005,
+    north: isPointBox ? Math.max(b.north, cLat + 0.075) : b.north + 0.005,
+    west: isPointBox ? Math.min(b.west, cLng - 0.075) : b.west - 0.005,
+    east: isPointBox ? Math.max(b.east, cLng + 0.075) : b.east + 0.005
+  }
+
+  let gmapsBounds = b.gmapsBounds
+  if (!gmapsBounds && gmaps.LatLngBounds && gmaps.LatLng) {
+    try {
+      gmapsBounds = new gmaps.LatLngBounds(
+        new gmaps.LatLng(effBounds.south, effBounds.west),
+        new gmaps.LatLng(effBounds.north, effBounds.east)
+      )
+    } catch {
+      gmapsBounds = null
+    }
+  }
+
+  const localityNames = new Set(variants)
+  ;[best.r.address_components?.[0]?.long_name, best.parsedAddr.city].forEach((val) => {
+    const nv = normText(val)
+    if (nv && nv.length >= 3) localityNames.add(nv)
+  })
+
+  const resolved = {
+    query: raw,
+    centerLat: cLat,
+    centerLng: cLng,
+    bounds: effBounds,
+    gmapsBounds,
+    isPointBox,
+    state: best.parsedAddr.state || '',
+    country: best.parsedAddr.country || '',
+    localityNames: [...localityNames]
+  }
+  areaBoundaryCacheJS.set(cacheKey, resolved)
+  return resolved
+}
+
+function isCoordInAreaJS(lat, lng, geo, areaBoundary, areaName) {
+  if (!areaBoundary || typeof lat !== 'number' || typeof lng !== 'number') return false
+  const b = areaBoundary.bounds
+  if (lat < b.south || lat > b.north || lng < b.west || lng > b.east) return false
+  if (areaBoundary.isPointBox && haversineKmJS(lat, lng, areaBoundary.centerLat, areaBoundary.centerLng) > 15.0) {
+    return false
+  }
+  if (geo) {
+    const expS = (areaBoundary.state || '').toLowerCase()
+    const actS = (geo.state || '').toLowerCase()
+    if (expS && actS && !actS.includes(expS) && !expS.includes(actS)) return false
+    const expC = (areaBoundary.country || '').toLowerCase()
+    const actC = (geo.country || '').toLowerCase()
+    if (expC && actC && !actC.includes(expC) && !expC.includes(actC)) return false
+    if (!cityMatchesJS(areaName, geo, areaBoundary)) return false
+
+    const pnameNorm = normText(geo.placeName || '')
+    const areaTokens = new Set([...getAreaVariantsJS(areaName), ...(areaBoundary.localityNames || [])])
+    if (pnameNorm && areaTokens.has(pnameNorm)) return false
+    if (haversineKmJS(lat, lng, areaBoundary.centerLat, areaBoundary.centerLng) < 0.06 && distinctTokens(geo.placeName || '').length === 0) {
+      return false
+    }
+  }
+  return true
 }
 
 async function verifyCandidatesWithGoogleMapsJS(candidates = [], visibleText = [], cityExplicitlyVisible = false, cityFilter = '') {
   const gmaps = typeof window !== 'undefined' ? window.google?.maps : null
   if (!gmaps || !Array.isArray(candidates) || candidates.length === 0) return null
+
+  let areaBoundary = null
+  if (cityFilter) {
+    areaBoundary = await resolveAreaBoundaryJS(cityFilter, gmaps)
+    if (!areaBoundary) return null
+  }
 
   const enrichByPlaceId = (placeId) => new Promise((resolve) => {
     try {
@@ -311,11 +502,12 @@ async function verifyCandidatesWithGoogleMapsJS(candidates = [], visibleText = [
     }
   })
 
-  const queryPlaces = (query) => new Promise((resolve) => {
+  const queryPlaces = (query, gmapsBounds = null) => new Promise((resolve) => {
     try {
       if (!gmaps.places?.PlacesService) return resolve([])
       const svc = new gmaps.places.PlacesService(document.createElement('div'))
-      svc.textSearch({ query }, async (results, status) => {
+      const reqOpts = gmapsBounds ? { query, bounds: gmapsBounds } : { query }
+      svc.textSearch(reqOpts, async (results, status) => {
         if (status !== gmaps.places.PlacesServiceStatus.OK || !Array.isArray(results)) {
           return resolve([])
         }
@@ -345,11 +537,12 @@ async function verifyCandidatesWithGoogleMapsJS(candidates = [], visibleText = [
     }
   })
 
-  const queryGeocoder = (query) => new Promise((resolve) => {
+  const queryGeocoder = (query, gmapsBounds = null) => new Promise((resolve) => {
     try {
       if (!gmaps.Geocoder) return resolve([])
       const geocoder = new gmaps.Geocoder()
-      geocoder.geocode({ address: query }, (results, status) => {
+      const reqOpts = gmapsBounds ? { address: query, bounds: gmapsBounds } : { address: query }
+      geocoder.geocode(reqOpts, (results, status) => {
         if (status !== 'OK' || !Array.isArray(results)) return resolve([])
         resolve(results.slice(0, 5).map((r) => {
           const lat = r.geometry?.location?.lat?.()
@@ -377,12 +570,24 @@ async function verifyCandidatesWithGoogleMapsJS(candidates = [], visibleText = [
   const verifiedPool = []
   const seen = new Set()
   const seenCoords = new Set()
+  const visibleCompact = (visibleText || []).map((v) => compactText(v)).join(' ')
+
   for (const cand of candidates) {
     const name = String(cand?.landmark || cand?.name || cand?.location_name || '').trim()
     const city = String(cand?.city || '').trim()
     const state = String(cand?.state || '').trim()
     const country = String(cand?.country || '').trim()
     if (!name) continue
+
+    if (
+      cityFilter &&
+      cityExplicitlyVisible &&
+      city &&
+      visibleCompact.includes(compactText(city)) &&
+      !cityMatchesJS(cityFilter, { city, formattedAddress: city }, areaBoundary)
+    ) {
+      continue
+    }
 
     const nameVariants = [name]
     if (/\bmatha?\b/i.test(name)) {
@@ -394,11 +599,9 @@ async function verifyCandidatesWithGoogleMapsJS(candidates = [], visibleText = [
     const queryVariants = []
     for (const nv of nameVariants) {
       if (cityFilter) {
-        queryVariants.push({ q: [nv, cityFilter, state, country].filter(Boolean).join(', '), strictCity: true })
+        const primaryArea = cityFilter.split(',')[0].trim()
+        queryVariants.push({ q: [nv, primaryArea, areaBoundary?.state, areaBoundary?.country].filter(Boolean).join(', '), strictCity: true })
         queryVariants.push({ q: [nv, cityFilter].filter(Boolean).join(', '), strictCity: true })
-        if (city && !cityMatchesJS(cityFilter, { city, formattedAddress: city })) {
-          queryVariants.push({ q: [nv, city, state, country].filter(Boolean).join(', '), strictCity: false })
-        }
       } else {
         queryVariants.push({ q: [nv, city, state, country].filter(Boolean).join(', '), strictCity: false })
         if (!cityExplicitlyVisible && city && (state || country)) {
@@ -411,21 +614,30 @@ async function verifyCandidatesWithGoogleMapsJS(candidates = [], visibleText = [
       if (!q || seen.has(q.toLowerCase())) continue
       seen.add(q.toLowerCase())
 
-      const placesRes = await queryPlaces(q)
-      const geoRes = placesRes.length > 0 ? placesRes : await queryGeocoder(q)
+      const placesRes = await queryPlaces(q, areaBoundary?.gmapsBounds || null)
+      const geoRes = placesRes.length > 0 ? placesRes : await queryGeocoder(q, areaBoundary?.gmapsBounds || null)
       for (const item of geoRes) {
-        const evalCand = strictCity && cityFilter ? { ...cand, city: cityFilter } : cand
+        if (cityFilter && !isCoordInAreaJS(item.latitude, item.longitude, item, areaBoundary, cityFilter)) {
+          continue
+        }
+        const evalCand = strictCity && cityFilter
+          ? {
+              ...cand,
+              city: cityFilter.split(',')[0].trim(),
+              state: areaBoundary?.state || cand?.state || '',
+              country: areaBoundary?.country || cand?.country || ''
+            }
+          : cand
         const scored = scoreGoogleCandidateMatch(item, evalCand, visibleText, cityExplicitlyVisible)
         if (scored) {
-          const inTarget = cityFilter ? cityMatchesJS(cityFilter, scored) : true
-          const rankScore = scored.evidenceScore + (inTarget && cityFilter ? 25 : 0)
+          const rankScore = scored.evidenceScore + (cityFilter ? 25 : 0)
           const coordKey = `${scored.latitude.toFixed(4)}_${scored.longitude.toFixed(4)}_${normText(scored.placeName)}`
           if (!seenCoords.has(coordKey)) {
             seenCoords.add(coordKey)
             verifiedPool.push({
               ...scored,
-              inTargetCity: inTarget,
-              outsideCityFilter: Boolean(cityFilter && !inTarget),
+              inTargetCity: true,
+              outsideCityFilter: false,
               rankScore
             })
           }
@@ -435,15 +647,13 @@ async function verifyCandidatesWithGoogleMapsJS(candidates = [], visibleText = [
   }
 
   verifiedPool.sort((a, b) => b.rankScore - a.rankScore)
-  const inCityMatches = cityFilter ? verifiedPool.filter((m) => m.inTargetCity) : verifiedPool
-  const outsideCityMatches = cityFilter ? verifiedPool.filter((m) => !m.inTargetCity) : []
-  const best = inCityMatches[0] || null
+  const best = verifiedPool[0] || null
   if (!best) return null
 
   return {
     ...best,
     cityCandidates: cityFilter
-      ? inCityMatches.slice(0, 5).map((m) => ({
+      ? verifiedPool.slice(0, 5).map((m) => ({
           name: m.placeName,
           landmark: m.placeName,
           address: m.formattedAddress,
@@ -459,16 +669,7 @@ async function verifyCandidatesWithGoogleMapsJS(candidates = [], visibleText = [
           inTargetCity: true
         }))
       : [],
-    outsideAlternatives: outsideCityMatches.slice(0, 3).map((o) => ({
-      name: o.placeName,
-      landmark: o.placeName,
-      city: o.city,
-      state: o.state,
-      country: o.country,
-      confidence: Math.min(Math.round(o.evidenceScore), 88),
-      outsideCityFilter: true,
-      reason: `Alternative outside ${cityFilter}: verified via ${o.provider}`
-    }))
+    outsideAlternatives: []
   }
 }
 
@@ -525,10 +726,7 @@ function buildGoogleVerifiedReport(browserVerified, responseData, file, clientEx
     verificationNotes: responseData.verification_notes || [],
     detectionMethod: `Gemini Vision AI + ${browserVerified.provider}`,
     visualClues: responseData.visual_evidence || responseData.visual_clues || [],
-    alternativeMatches:
-      browserVerified.outsideAlternatives?.length > 0
-        ? browserVerified.outsideAlternatives
-        : (responseData.alternative_matches || []),
+    alternativeMatches: responseData.city_filter ? [] : (responseData.alternative_matches || []),
     metadata: {
       fileName: file.name,
       fileSize: `${(file.size / 1024).toFixed(1)} KB`,
@@ -582,7 +780,7 @@ export async function analyzeImageLocation(file, onStageUpdate, options = {}) {
   for (const targetUrl of uniqueUrls) {
     try {
       const controller = new AbortController()
-      const timeoutId = setTimeout(() => controller.abort(), 65000)
+      const timeoutId = setTimeout(() => controller.abort(), 90000)
 
       response = await fetch(targetUrl, {
         method: 'POST',
@@ -630,18 +828,21 @@ export async function analyzeImageLocation(file, onStageUpdate, options = {}) {
           }
         }
 
+        const activeFilter = responseData.city_filter || cityFilter
         return {
           success: false,
           status: responseData.status || 'uncertain',
           error: responseData.error || `HTTP_${response.status}`,
-          message: responseData.message || `Backend server returned HTTP ${response.status}`,
+          message: responseData.error === 'NO_CITY_MATCH'
+            ? 'No reliable match found within the selected area.'
+            : (responseData.message || `Backend server returned HTTP ${response.status}`),
           requires_key: Boolean(responseData.requires_key),
           locationName: responseData.location_name || 'Uncertain Location',
           landmark: responseData.landmark || '',
           city: responseData.city || '',
           state: responseData.state || '',
           country: responseData.country || '',
-          cityFilter: responseData.city_filter || cityFilter,
+          cityFilter: activeFilter,
           cityCandidates: responseData.city_candidates || [],
           confidenceScore: responseData.confidence !== undefined
             ? Math.min(Math.round(Number(responseData.confidence) * 10) / 10, 95)
@@ -657,7 +858,7 @@ export async function analyzeImageLocation(file, onStageUpdate, options = {}) {
           exifStatus: responseData.exif_status || null,
           exifMessage: responseData.exif_message || null,
           visualClues: responseData.visual_evidence || responseData.visual_clues || [],
-          alternativeMatches: responseData.alternative_matches || [],
+          alternativeMatches: activeFilter ? [] : (responseData.alternative_matches || []),
           httpStatus: response.status,
           extractedMetadata: {
             fileName: file.name,
@@ -738,7 +939,7 @@ export async function analyzeImageLocation(file, onStageUpdate, options = {}) {
         verificationNotes: responseData.verification_notes || [],
         detectionMethod: responseData.method || (responseData.verified ? 'Direct Hardware Sensor GPS Extraction' : 'Gemini Vision AI + Validation'),
         visualClues: responseData.visual_evidence || responseData.visual_clues || [],
-        alternativeMatches: responseData.alternative_matches || [],
+        alternativeMatches: (responseData.city_filter || cityFilter) ? [] : (responseData.alternative_matches || []),
         metadata: responseData.metadata || {
           fileName: file.name,
           fileSize: `${(file.size / 1024).toFixed(1)} KB`,
