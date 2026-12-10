@@ -133,13 +133,26 @@ export async function reverseGeocode(latitude, longitude) {
  * so an arbitrary geocoder result is never treated as proof.
  */
 const GENERIC_PLACE_WORDS = new Set([
-  'the', 'a', 'an', 'of', 'in', 'at', 'on', 'and', 'for', 'to', 'near',
-  'road', 'street', 'st', 'rd', 'avenue', 'ave', 'lane', 'nagar', 'layout',
-  'cross', 'main', 'city', 'town', 'village', 'district', 'taluk', 'state',
-  'india', 'mall', 'center', 'centre', 'complex', 'building', 'college',
-  'school', 'university', 'institute', 'engineering', 'temple', 'fort',
-  'palace', 'hospital', 'hotel', 'restaurant', 'cafe', 'store', 'shop',
-  'mart', 'station', 'junction', 'bridge', 'park', 'garden', 'market', 'tower'
+  'the', 'a', 'an', 'of', 'in', 'at', 'on', 'and', 'for', 'to', 'near', 'opp', 'opposite',
+  'road', 'street', 'st', 'rd', 'avenue', 'ave', 'lane', 'nagar', 'layout', 'cross', 'main',
+  'marg', 'circle', 'chowk', 'gate', 'bus', 'stand', 'branch', 'hall', 'bhavan', 'kendra',
+  'city', 'town', 'village', 'district', 'taluk', 'state', 'india', 'mall', 'center', 'centre',
+  'complex', 'building', 'college', 'school', 'university', 'institute', 'engineering',
+  'temple', 'mandir', 'masjid', 'church', 'math', 'mutt', 'matha', 'fort', 'palace',
+  'hospital', 'hotel', 'restaurant', 'cafe', 'store', 'shop', 'mart', 'station',
+  'junction', 'bridge', 'park', 'garden', 'market', 'tower', 'plaza', 'sri', 'shri', 'new', 'old'
+])
+
+const NON_POI_GEO_TYPES_JS = new Set([
+  'locality', 'administrative', 'administrative_area_level_1', 'administrative_area_level_2',
+  'sublocality', 'sublocality_level_1', 'neighborhood', 'route', 'highway', 'residential',
+  'unclassified', 'tertiary', 'secondary', 'primary', 'street_address', 'postal_code', 'political'
+])
+
+const POI_GEO_TYPES_JS = new Set([
+  'point_of_interest', 'establishment', 'premise', 'university', 'mall', 'shopping_mall',
+  'tourist_attraction', 'temple', 'hindu_temple', 'place_of_worship', 'college', 'school',
+  'museum', 'monument', 'amenity', 'tourism', 'historic', 'building'
 ])
 
 const normText = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9\s]+/g, ' ').trim()
@@ -156,6 +169,19 @@ function parseGoogleAddrComponents(components) {
     else if (types.includes('administrative_area_level_2') && !city) city = val
     else if (types.includes('administrative_area_level_1') && !state) state = val
     else if (types.includes('country') && !country) country = val
+  }
+  return { city, state, country }
+}
+
+function parseFormattedAddressFallback(formattedAddress) {
+  const parts = String(formattedAddress || '').split(',').map((p) => p.trim()).filter(Boolean)
+  const country = parts.length >= 1 ? parts[parts.length - 1] : ''
+  const stateRaw = parts.length >= 2 ? parts[parts.length - 2] : ''
+  const state = stateRaw.replace(/\s+\d{5,6}$/, '').trim()
+  let city = ''
+  if (parts.length >= 3) {
+    const rawCity = parts[parts.length - 3]
+    city = rawCity.replace(/\s+\d{5,6}$/, '').trim()
   }
   return { city, state, country }
 }
@@ -182,9 +208,12 @@ function scoreGoogleCandidateMatch(geo, cand, visibleText = [], cityExplicitlyVi
     }
   }
 
-  const hayNorm = `${normText(geo.placeName)} ${normText(geo.formattedAddress)}`
+  const firstSeg = String(geo.formattedAddress || '').split(',')[0] || ''
+  const primaryNorm = `${normText(geo.placeName)} ${normText(firstSeg)}`.trim()
+  const primaryCompact = compactText(`${geo.placeName} ${firstSeg}`)
+  const primaryTokens = new Set(primaryNorm.split(/\s+/))
+
   const hayCompact = compactText(`${geo.placeName} ${geo.formattedAddress}`)
-  const hayTokens = new Set(hayNorm.split(/\s+/))
   const candCityNorm = normText(candCity)
   const candNameNorm = normText(candName)
 
@@ -192,29 +221,32 @@ function scoreGoogleCandidateMatch(geo, cand, visibleText = [], cityExplicitlyVi
 
   const nameCompact = compactText(candName)
   const distinctive = distinctTokens(candName)
-  const phraseHit = nameCompact.length >= 3 && hayCompact.includes(nameCompact)
+  const phraseHit = nameCompact.length >= 3 && primaryCompact.includes(nameCompact)
   const types = new Set((geo.types || []).map((t) => String(t).toLowerCase()))
-  const pureLocality =
-    (types.has('locality') || types.has('administrative_area_level_2')) &&
-    !types.has('point_of_interest') &&
-    !types.has('establishment') &&
-    !types.has('shopping_mall') &&
-    !types.has('university') &&
-    !phraseHit
-  if (pureLocality) return null
+  const hasNonPoi = [...types].some((t) => NON_POI_GEO_TYPES_JS.has(t))
+  const hasPoi = [...types].some((t) => POI_GEO_TYPES_JS.has(t))
+  if (hasNonPoi && !hasPoi) return null
 
   let score = 0
   if (phraseHit) {
-    score += 50
+    score += 48
   } else if (distinctive.length > 0) {
-    const hits = distinctive.filter((t) => hayTokens.has(t))
+    const hits = distinctive.filter((t) => primaryTokens.has(t))
     const ratio = hits.length / distinctive.length
     if (hits.length === 0 || (distinctive.length > 1 && ratio < 0.5)) return null
     score += 40 * ratio
   } else {
-    if (!hayNorm.includes(candNameNorm)) return null
+    if (!primaryNorm.includes(candNameNorm)) return null
     if (candCity && geo.city && !normText(geo.formattedAddress).includes(candCityNorm)) return null
-    score += 32
+    score += 34
+  }
+
+  const lmType = String(cand?.landmark_type || '').toLowerCase()
+  if (lmType && types.size > 0) {
+    if (lmType === 'temple_math' && (types.has('hindu_temple') || types.has('place_of_worship'))) score += 6
+    else if (lmType === 'mall_commercial' && (types.has('shopping_mall') || types.has('store'))) score += 6
+    else if (lmType === 'college_school' && (types.has('university') || types.has('school'))) score += 6
+    else if (lmType === 'monument_fort' && (types.has('tourist_attraction') || types.has('museum'))) score += 6
   }
 
   let clueHits = 0
@@ -232,7 +264,7 @@ function scoreGoogleCandidateMatch(geo, cand, visibleText = [], cityExplicitlyVi
   if (candCountry && geo.country) score += 6
   score += 12 // Google verified bonus
 
-  if (score < 52) return null
+  if (score < 60) return null
   return { ...geo, evidenceScore: Math.min(score, 98), matchedCandidate: cand }
 }
 
@@ -264,31 +296,49 @@ async function verifyCandidatesWithGoogleMapsJS(candidates = [], visibleText = [
   const gmaps = typeof window !== 'undefined' ? window.google?.maps : null
   if (!gmaps || !Array.isArray(candidates) || candidates.length === 0) return null
 
+  const enrichByPlaceId = (placeId) => new Promise((resolve) => {
+    try {
+      if (!placeId || !gmaps.Geocoder) return resolve(null)
+      const geocoder = new gmaps.Geocoder()
+      geocoder.geocode({ placeId }, (results, status) => {
+        if (status === 'OK' && Array.isArray(results) && results[0]) {
+          return resolve(parseGoogleAddrComponents(results[0].address_components))
+        }
+        resolve(null)
+      })
+    } catch {
+      resolve(null)
+    }
+  })
+
   const queryPlaces = (query) => new Promise((resolve) => {
     try {
       if (!gmaps.places?.PlacesService) return resolve([])
       const svc = new gmaps.places.PlacesService(document.createElement('div'))
-      svc.textSearch({ query }, (results, status) => {
+      svc.textSearch({ query }, async (results, status) => {
         if (status !== gmaps.places.PlacesServiceStatus.OK || !Array.isArray(results)) {
           return resolve([])
         }
-        resolve(results.slice(0, 5).map((r) => {
+        const topResults = results.slice(0, 5)
+        const parsedList = await Promise.all(topResults.map(async (r, i) => {
           const lat = r.geometry?.location?.lat?.()
           const lng = r.geometry?.location?.lng?.()
           if (typeof lat !== 'number' || typeof lng !== 'number') return null
-          const parts = (r.formatted_address || '').split(',').map((p) => p.trim())
+          const enriched = i < 2 ? await enrichByPlaceId(r.place_id) : null
+          const fallback = parseFormattedAddressFallback(r.formatted_address)
           return {
             latitude: Number(lat.toFixed(6)),
             longitude: Number(lng.toFixed(6)),
             placeName: r.name || '',
             formattedAddress: r.formatted_address || '',
-            city: parts.length >= 3 ? parts[parts.length - 3] : '',
-            state: parts.length >= 2 ? parts[parts.length - 2].replace(/\s+\d{5,6}$/, '') : '',
-            country: parts.length >= 1 ? parts[parts.length - 1] : '',
+            city: enriched?.city || fallback.city,
+            state: enriched?.state || fallback.state,
+            country: enriched?.country || fallback.country,
             types: r.types || [],
             provider: 'Google Places JS API'
           }
-        }).filter(Boolean))
+        }))
+        resolve(parsedList.filter(Boolean))
       })
     } catch {
       resolve([])
@@ -334,20 +384,28 @@ async function verifyCandidatesWithGoogleMapsJS(candidates = [], visibleText = [
     const country = String(cand?.country || '').trim()
     if (!name) continue
 
-    const queryVariants = cityFilter
-      ? [
-          { q: [name, cityFilter, state, country].filter(Boolean).join(', '), strictCity: true },
-          { q: [name, cityFilter].filter(Boolean).join(', '), strictCity: true },
-          ...(city && !cityMatchesJS(cityFilter, { city, formattedAddress: city })
-            ? [{ q: [name, city, state, country].filter(Boolean).join(', '), strictCity: false }]
-            : [])
-        ]
-      : [
-          { q: [name, city, state, country].filter(Boolean).join(', '), strictCity: false },
-          ...(!cityExplicitlyVisible && city && (state || country)
-            ? [{ q: [name, state, country].filter(Boolean).join(', '), strictCity: false }]
-            : [])
-        ]
+    const nameVariants = [name]
+    if (/\bmatha?\b/i.test(name)) {
+      nameVariants.push(name.replace(/\bmatha?\b/i, 'Mutt'))
+    } else if (/\bmutt\b/i.test(name)) {
+      nameVariants.push(name.replace(/\bmutt\b/i, 'Math'))
+    }
+
+    const queryVariants = []
+    for (const nv of nameVariants) {
+      if (cityFilter) {
+        queryVariants.push({ q: [nv, cityFilter, state, country].filter(Boolean).join(', '), strictCity: true })
+        queryVariants.push({ q: [nv, cityFilter].filter(Boolean).join(', '), strictCity: true })
+        if (city && !cityMatchesJS(cityFilter, { city, formattedAddress: city })) {
+          queryVariants.push({ q: [nv, city, state, country].filter(Boolean).join(', '), strictCity: false })
+        }
+      } else {
+        queryVariants.push({ q: [nv, city, state, country].filter(Boolean).join(', '), strictCity: false })
+        if (!cityExplicitlyVisible && city && (state || country)) {
+          queryVariants.push({ q: [nv, state, country].filter(Boolean).join(', '), strictCity: false })
+        }
+      }
+    }
 
     for (const { q, strictCity } of queryVariants) {
       if (!q || seen.has(q.toLowerCase())) continue
@@ -554,7 +612,8 @@ export async function analyzeImageLocation(file, onStageUpdate, options = {}) {
         const canCrossCheckGoogle =
           (responseData.error === 'INSUFFICIENT_VERIFICATION' ||
             responseData.error === 'COORDINATES_UNVERIFIED' ||
-            responseData.error === 'NO_CITY_MATCH') &&
+            responseData.error === 'NO_CITY_MATCH' ||
+            (responseData.error === 'LOCATION_UNCERTAIN' && Number(responseData.confidence || 0) >= 45)) &&
           Array.isArray(responseData.candidates) &&
           responseData.candidates.length > 0
 
@@ -953,6 +1012,54 @@ export async function validateCandidatePlace(candidate) {
       clearTimeout(timeoutId)
       const data = await response.json().catch(() => ({}))
       if (!response.ok || !data.success) {
+        // Fallback to browser Google Places/Geocoder if backend REST keys failed or Nominatim missed it
+        const browserMatch = await verifyCandidatesWithGoogleMapsJS(
+          [candidate],
+          [candidate?.landmark || candidate?.name || ''].filter(Boolean),
+          false,
+          ''
+        )
+        if (browserMatch) {
+          const withinIndia =
+            browserMatch.latitude >= 6.4 &&
+            browserMatch.latitude <= 37.6 &&
+            browserMatch.longitude >= 68.0 &&
+            browserMatch.longitude <= 97.5
+          const finalCity = browserMatch.city || candidate?.city || ''
+          const finalState = browserMatch.state || candidate?.state || ''
+          const finalCountry = browserMatch.country || candidate?.country || ''
+          const regionStr = [finalCity, finalState, finalCountry].filter(Boolean).join(', ')
+          const placeLabel = browserMatch.placeName || candidate?.landmark || candidate?.name || 'Validated Candidate'
+          return {
+            success: true,
+            status: 'identified',
+            source: 'BACKEND_NEURAL_MODEL',
+            sourceType: 'AI_ESTIMATE',
+            locationName: finalCity && !placeLabel.toLowerCase().includes(finalCity.toLowerCase()) ? `${placeLabel}, ${finalCity}` : placeLabel,
+            landmark: placeLabel,
+            city: finalCity,
+            state: finalState,
+            country: finalCountry,
+            formattedAddress: browserMatch.formattedAddress || regionStr,
+            region: regionStr,
+            coordinates: {
+              latitude: browserMatch.latitude,
+              longitude: browserMatch.longitude,
+              altitude: null
+            },
+            withinIndia,
+            geographicClassification: withinIndia ? 'Within India Geographic Bounds' : 'Outside India Geographic Bounds',
+            placeValidated: true,
+            validationProvider: browserMatch.provider,
+            confidenceScore: Math.min(Math.round(browserMatch.evidenceScore * 10) / 10, 90),
+            verified: false,
+            isEstimate: true,
+            matchPrecision: 'exact_place',
+            verificationStatus: 'AI_ESTIMATE_VALIDATED_PLACE',
+            resultReason: `Candidate verified via ${browserMatch.provider}.`,
+            detectionMethod: `Alternative Candidate Validated via ${browserMatch.provider}`
+          }
+        }
         return {
           success: false,
           message: data.message || 'Candidate location could not be validated.'

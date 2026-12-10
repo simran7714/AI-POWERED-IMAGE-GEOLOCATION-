@@ -747,6 +747,11 @@ export default function ImageAnalysis({
                           {targetRegion}
                         </p>
                       )}
+                      {(analysisReport.visualClues?.[0] || analysisReport.resultReason) && (
+                        <p className="text-[11px] text-charcoal/65 dark:text-dark-warmwhite/65 mt-1.5 leading-snug line-clamp-2">
+                          {analysisReport.visualClues?.[0] || analysisReport.resultReason}
+                        </p>
+                      )}
                     </div>
 
                     {/* Structured City / State-UT / Country */}

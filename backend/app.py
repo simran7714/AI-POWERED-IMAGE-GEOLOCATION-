@@ -744,10 +744,24 @@ def _parse_google_address_components(components):
 GENERIC_PLACE_WORDS = {
     'the', 'a', 'an', 'of', 'in', 'at', 'on', 'and', 'for', 'to', 'near', 'opp', 'opposite',
     'road', 'street', 'st', 'rd', 'avenue', 'ave', 'lane', 'nagar', 'layout', 'cross', 'main',
+    'marg', 'circle', 'chowk', 'gate', 'bus', 'stand', 'branch', 'hall', 'bhavan', 'kendra',
     'city', 'town', 'village', 'district', 'taluk', 'state', 'india', 'mall', 'center', 'centre',
     'complex', 'building', 'college', 'school', 'university', 'institute', 'engineering',
-    'temple', 'fort', 'palace', 'hospital', 'hotel', 'restaurant', 'cafe', 'store', 'shop',
-    'mart', 'station', 'junction', 'bridge', 'park', 'garden', 'market', 'tower', 'plaza'
+    'temple', 'mandir', 'masjid', 'church', 'math', 'mutt', 'matha', 'fort', 'palace',
+    'hospital', 'hotel', 'restaurant', 'cafe', 'store', 'shop', 'mart', 'station',
+    'junction', 'bridge', 'park', 'garden', 'market', 'tower', 'plaza', 'sri', 'shri', 'new', 'old'
+}
+
+NON_POI_GEO_TYPES = {
+    'locality', 'administrative', 'administrative_area_level_1', 'administrative_area_level_2',
+    'sublocality', 'sublocality_level_1', 'neighborhood', 'route', 'highway', 'residential',
+    'unclassified', 'tertiary', 'secondary', 'primary', 'street_address', 'postal_code', 'political'
+}
+
+POI_GEO_TYPES = {
+    'point_of_interest', 'establishment', 'premise', 'university', 'mall', 'shopping_mall',
+    'tourist_attraction', 'temple', 'hindu_temple', 'place_of_worship', 'college', 'school',
+    'museum', 'monument', 'amenity', 'tourism', 'historic', 'building'
 }
 
 def _normalize_text(text):
@@ -864,45 +878,49 @@ def _forward_geocode_nominatim_list(query_text, max_results=5):
     """Fallback forward geocoding via OpenStreetMap Nominatim returning top candidate matches."""
     if not query_text:
         return []
-    try:
-        encoded_q = urllib.parse.quote(query_text)
-        url = f"https://nominatim.openstreetmap.org/search?q={encoded_q}&format=jsonv2&addressdetails=1&limit={max_results}"
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-            'Accept-Language': 'en',
-            'Referer': 'https://www.openstreetmap.org/'
-        }
-        req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=4) as resp:
-            if resp.status == 200:
-                results = json.loads(resp.read().decode('utf-8'))
-                out = []
-                if isinstance(results, list):
-                    for r0 in results:
-                        lat = r0.get('lat')
-                        lon = r0.get('lon')
-                        if lat is None or lon is None:
-                            continue
-                        addr = r0.get('address') or {}
-                        city = addr.get('city') or addr.get('town') or addr.get('village') or addr.get('state_district') or ''
-                        state = addr.get('state') or addr.get('region') or ''
-                        country = addr.get('country') or ''
-                        r_type = r0.get('type') or r0.get('category') or ''
-                        out.append({
-                            "validated": True,
-                            "latitude": round(float(lat), 6),
-                            "longitude": round(float(lon), 6),
-                            "place_name": r0.get('name') or '',
-                            "formatted_address": r0.get('display_name', ''),
-                            "city": city,
-                            "state": state,
-                            "country": country,
-                            "types": [r_type] if r_type else [],
-                            "provider": "OpenStreetMap Nominatim"
-                        })
-                return out
-    except Exception as e:
-        sys.stderr.write(f"Nominatim forward geocode notice: {e}\n")
+    encoded_q = urllib.parse.quote(query_text)
+    url = f"https://nominatim.openstreetmap.org/search?q={encoded_q}&format=jsonv2&addressdetails=1&limit={max_results}"
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'Accept-Language': 'en',
+        'Referer': 'https://www.openstreetmap.org/'
+    }
+    for attempt in range(2):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                if resp.status == 200:
+                    results = json.loads(resp.read().decode('utf-8'))
+                    out = []
+                    if isinstance(results, list):
+                        for r0 in results:
+                            lat = r0.get('lat')
+                            lon = r0.get('lon')
+                            if lat is None or lon is None:
+                                continue
+                            addr = r0.get('address') or {}
+                            city = addr.get('city') or addr.get('town') or addr.get('village') or addr.get('state_district') or ''
+                            state = addr.get('state') or addr.get('region') or ''
+                            country = addr.get('country') or ''
+                            r_type = r0.get('type') or r0.get('category') or ''
+                            out.append({
+                                "validated": True,
+                                "latitude": round(float(lat), 6),
+                                "longitude": round(float(lon), 6),
+                                "place_name": r0.get('name') or '',
+                                "formatted_address": r0.get('display_name', ''),
+                                "city": city,
+                                "state": state,
+                                "country": country,
+                                "types": [t for t in [r0.get('category'), r_type] if t],
+                                "provider": "OpenStreetMap Nominatim"
+                            })
+                    return out
+        except Exception as e:
+            if attempt == 0 and 'timed out' in str(e).lower():
+                continue
+            sys.stderr.write(f"Nominatim forward geocode notice: {e}\n")
+            break
     return []
 
 def forward_geocode_nominatim(query_text):
@@ -952,9 +970,13 @@ def _score_candidate_match(geocoded, candidate, visible_text=None, city_explicit
         if nc not in ac and ac not in nc and nc not in _normalize_text(act_addr):
             return 0.0, f"City printed in image ('{cand_city}') conflicts with geocoded city ('{act_city}')."
 
+    first_seg = act_addr.split(',')[0].strip() if act_addr else ''
+    primary_norm = _normalize_text(f"{act_name} {first_seg}")
+    primary_compact = _compact_text(f"{act_name} {first_seg}")
+    primary_tokens = set(primary_norm.split())
+
     haystack_norm = f"{_normalize_text(act_name)} {_normalize_text(act_addr)}"
     haystack_compact = _compact_text(f"{act_name} {act_addr}")
-    haystack_tokens = set(haystack_norm.split())
 
     city_norm = _normalize_text(cand_city)
     name_norm = _normalize_text(cand_name)
@@ -966,40 +988,47 @@ def _score_candidate_match(geocoded, candidate, visible_text=None, city_explicit
     if has_specific_place:
         name_compact = _compact_text(cand_name)
         distinctive = _distinctive_tokens(cand_name)
-        name_words_only = set(name_norm.split()) - set(city_norm.split())
-        phrase_hit = len(name_compact) >= 3 and name_compact in haystack_compact
+        primary_phrase_hit = len(name_compact) >= 3 and name_compact in primary_compact
 
-        # Reject generic locality centers when we searched for a specific POI/building
-        is_pure_locality = (
-            bool(act_types & {'locality', 'administrative', 'administrative_area_level_2'})
-            and not bool(act_types & {'point_of_interest', 'establishment', 'premise', 'university', 'mall', 'shopping_mall', 'tourist_attraction', 'temple', 'hindu_temple', 'place_of_worship'})
-            and not phrase_hit
-        )
-        if is_pure_locality:
-            return 0.0, f"Geocoder returned administrative locality ('{act_name or act_city}') rather than landmark '{cand_name}'."
+        # Reject roads, streets, postal codes, and generic administrative centers when looking for a specific venue/landmark
+        is_non_poi = bool(act_types & NON_POI_GEO_TYPES) and not bool(act_types & POI_GEO_TYPES)
+        if is_non_poi:
+            return 0.0, f"Geocoder returned road/area ('{act_name or act_city}') rather than landmark '{cand_name}'."
 
-        if phrase_hit:
+        if primary_phrase_hit:
             score += 48.0
-            match_reasons.append(f"Name match '{act_name or cand_name}'")
+            match_reasons.append(f"Primary name match '{act_name or first_seg}'")
         elif distinctive:
-            matched_distinct = [t for t in distinctive if t in haystack_tokens]
-            ratio = len(matched_distinct) / len(distinctive)
-            if not matched_distinct or (len(distinctive) > 1 and ratio < 0.5):
-                return 0.0, f"Geocoded result '{act_name or act_addr[:48]}' did not match landmark name '{cand_name}'."
-            score += 38.0 * ratio
-            match_reasons.append(f"Keyword match ({', '.join(matched_distinct)})")
+            # Match distinctive tokens specifically against the geocoded place name (not outer street address)
+            matched_primary = [t for t in distinctive if t in primary_tokens]
+            ratio = len(matched_primary) / len(distinctive)
+            if not matched_primary or (len(distinctive) > 1 and ratio < 0.5):
+                return 0.0, f"Geocoded place '{act_name or first_seg}' did not match landmark name '{cand_name}'."
+            score += 40.0 * ratio
+            match_reasons.append(f"Place name match ({', '.join(matched_primary)})")
         else:
-            # Generic-only landmark phrase like 'City Mall' -> require word-level sequence + city agreement
-            if name_norm not in haystack_norm:
-                return 0.0, f"Generic landmark phrase '{cand_name}' missing in '{act_name or act_addr[:48]}'."
+            if name_norm not in primary_norm:
+                return 0.0, f"Place phrase '{cand_name}' missing in geocoded place '{act_name or first_seg}'."
             if cand_city and act_city and _normalize_text(cand_city) not in _normalize_text(act_addr):
                 return 0.0, f"Generic landmark '{cand_name}' matched wrong city '{act_city}'."
-            score += 30.0
+            score += 34.0
             match_reasons.append(f"Phrase match '{cand_name}'")
     else:
         return 0.0, "Candidate lacks a specific landmark or venue name to verify."
 
-    # Visual text clues bonus (checking literal OCR tokens against address)
+    # Compare visual landmark category vs geocoded place types when available
+    landmark_type = str(candidate.get('landmark_type') or '').lower().strip()
+    if landmark_type and act_types:
+        if landmark_type == 'temple_math' and bool(act_types & {'temple', 'hindu_temple', 'place_of_worship', 'amenity', 'historic'}):
+            score += 6.0
+        elif landmark_type == 'mall_commercial' and bool(act_types & {'mall', 'shopping_mall', 'store', 'department_store', 'shop'}):
+            score += 6.0
+        elif landmark_type == 'college_school' and bool(act_types & {'college', 'school', 'university'}):
+            score += 6.0
+        elif landmark_type == 'monument_fort' and bool(act_types & {'monument', 'tourist_attraction', 'historic', 'tourism', 'museum'}):
+            score += 6.0
+
+    # Visual text clues bonus (checking literal permanent signage against geocoded name/address)
     if visible_text:
         matched_clues = 0
         for clue in visible_text:
@@ -1008,14 +1037,13 @@ def _score_candidate_match(geocoded, candidate, visible_text=None, city_explicit
                 matched_clues += 1
         if matched_clues > 0:
             score += min(matched_clues * 8.0, 16.0)
-            match_reasons.append(f"{matched_clues} visible text clue(s) confirmed in address")
+            match_reasons.append(f"{matched_clues} visible clue(s) matched address")
 
     # City/state/country corroboration
     if cand_city and act_city and (_normalize_text(cand_city) in _normalize_text(act_city) or _normalize_text(act_city) in _normalize_text(cand_city)):
         score += 14.0
         match_reasons.append(f"City confirmed ({act_city})")
     elif cand_city and act_city:
-        # Unbiased cross-city correction within same state/country
         score += 4.0
         match_reasons.append(f"Located in {act_city} (overriding uncertain city guess)")
 
@@ -1116,23 +1144,29 @@ def verify_and_rank_candidates(candidates, visible_text=None, city_explicitly_vi
         if not cand_name:
             continue
 
+        # Include generic Indian institution spelling alternates (e.g. Math <-> Mutt) when candidate contains them
+        name_variants = [cand_name]
+        if re.search(r'\bmatha?\b', cand_name, flags=re.IGNORECASE):
+            name_variants.append(re.sub(r'\bmatha?\b', 'Mutt', cand_name, flags=re.IGNORECASE))
+        elif re.search(r'\bmutt\b', cand_name, flags=re.IGNORECASE):
+            name_variants.append(re.sub(r'\bmutt\b', 'Math', cand_name, flags=re.IGNORECASE))
+
         queries = []
-        if city_filter:
-            # Constrain search explicitly to the user's specified city/town/district first
-            constrained_parts = [p for p in [cand_name, city_filter, cand_state, cand_country] if p]
-            queries.append((", ".join(constrained_parts), True, True))
-            if cand_state or cand_country:
-                queries.append((", ".join([cand_name, city_filter]), True, True))
-            # Allow candidate's own city ONLY to surface clearly marked outside-city alternatives if city has none
-            if cand_city and not _city_matches_result(city_filter, {'city': cand_city, 'formatted_address': cand_city}):
-                alt_parts = [p for p in [cand_name, cand_city, cand_state, cand_country] if p]
-                queries.append((", ".join(alt_parts), False, False))
-        else:
-            specific_parts = [p for p in [cand_name, cand_city, cand_state, cand_country] if p]
-            queries.append((", ".join(specific_parts), True, False))
-            if not city_explicitly_visible and cand_city and (cand_state or cand_country):
-                unbiased_parts = [p for p in [cand_name, cand_state, cand_country] if p]
-                queries.append((", ".join(unbiased_parts), False, False))
+        for nv in name_variants:
+            if city_filter:
+                constrained_parts = [p for p in [nv, city_filter, cand_state, cand_country] if p]
+                queries.append((", ".join(constrained_parts), True, True))
+                if cand_state or cand_country:
+                    queries.append((", ".join([nv, city_filter]), True, True))
+                if cand_city and not _city_matches_result(city_filter, {'city': cand_city, 'formatted_address': cand_city}):
+                    alt_parts = [p for p in [nv, cand_city, cand_state, cand_country] if p]
+                    queries.append((", ".join(alt_parts), False, False))
+            else:
+                specific_parts = [p for p in [nv, cand_city, cand_state, cand_country] if p]
+                queries.append((", ".join(specific_parts), True, False))
+                if not city_explicitly_visible and cand_city and (cand_state or cand_country):
+                    unbiased_parts = [p for p in [nv, cand_state, cand_country] if p]
+                    queries.append((", ".join(unbiased_parts), False, False))
 
         for q, was_city_specific, strict_in_city in queries:
             if not q or q.lower() in seen_queries:
@@ -1150,7 +1184,7 @@ def verify_and_rank_candidates(candidates, visible_text=None, city_explicitly_vi
                     visible_text=visible_text,
                     city_explicitly_visible=city_explicitly_visible
                 )
-                if match_score >= 48.0:
+                if match_score >= 60.0:
                     in_target = _city_matches_result(city_filter, geo) if city_filter else True
                     cand_conf = float(cand.get('confidence') or 75.0)
                     google_verified = 'Google' in geo.get('provider', '')
@@ -1201,6 +1235,19 @@ def verify_and_rank_candidates(candidates, visible_text=None, city_explicitly_vi
         in_city_candidates = verified_pool
         outside_city_candidates = []
         best = verified_pool[0] if verified_pool else None
+
+        # If city was NOT explicitly printed in image and top 2 verified matches in different cities
+        # tie closely in score, treat as ambiguous instead of picking one city arbitrarily
+        if best and not city_explicitly_visible and len(verified_pool) > 1:
+            second = verified_pool[1]
+            c1 = _normalize_text(best.get("city"))
+            c2 = _normalize_text(second.get("city"))
+            if c1 and c2 and c1 != c2 and (best["combined_rank"] - second["combined_rank"]) < 3.5:
+                rejected_notes.insert(
+                    0,
+                    f"Ambiguous close matches across cities ('{best.get('place_name')}, {best.get('city')}' vs '{second.get('place_name')}, {second.get('city')}')."
+                )
+                best = None
 
     # Enrich winning Google Places result with reverse geocoding address if needed
     if best and best.get("provider") == "Google Places API":
@@ -1270,10 +1317,10 @@ def call_gemini_vision(image_bytes, mime_type, api_key, city_filter=''):
         "- Terrain & vegetation (Himalayas, Western Ghats, Thar Desert, backwaters, tea gardens, islands)\n"
         "- Signage, vehicle plates, road markings, and scripts (Devanagari, Tamil, Telugu, Kannada, Malayalam, Bengali, Gujarati, Gurmukhi, Odia, Assamese, Urdu, English, etc.)\n\n"
         "STRICT RULES:\n"
-        "1. EXTRACT EXACT LITERAL TEXT FIRST: List exact shop names, mall names, college/building titles, road signs, PIN codes, district names, and non-English scripts actually visible in visible_text.\n"
-        "2. DO NOT FABRICATE CITY CERTAINTY: Set city_explicitly_visible=true ONLY if the city/town name itself is readable in the pixels OR the monument is unmistakable (e.g. Taj Mahal, Charminar). For regional shops/malls/buildings whose signage lacks a city name, set city_explicitly_visible=false and provide 3-5 candidate locations across plausible cities.\n"
-        "3. PAN-INDIA COVERAGE: Consider all 28 Indian States and 8 Union Territories equally without defaulting to Bengaluru, Delhi, or Mumbai.\n"
-        "4. INDIA PRIORITY WITHOUT FORCING: Prioritize India for ambiguous clues compatible with India, but DO NOT force India if evidence points elsewhere.\n"
+        "1. EXTRACT PERMANENT SIGNAGE vs WATERMARKS: List permanent physical signage, shop boards, mall/college/temple names, street/road signs, PIN codes, and scripts in visible_text. Treat social handles/photo watermarks (like @cityname) only as weak hints—do NOT pretend a watermark names the building.\n"
+        "2. DO NOT FABRICATE CITY OR BUILDING CERTAINTY: Set city_explicitly_visible=true ONLY if the city/town name is printed on permanent signage OR the landmark is globally unmistakable. If ambiguous, set city_explicitly_visible=false, reflect realistic uncertainty in confidence (<75), and provide 3-5 candidate venues across plausible cities.\n"
+        "3. GENERIC SCENES MUST BE UNCERTAIN: If the photograph shows a generic doorway, wall, street, interior, or tree without distinctive signage or unique landmark features, return status=\"uncertain\", identified=false, confidence<=40.\n"
+        "4. PAN-INDIA COVERAGE WITHOUT FORCING: Consider all 28 Indian States and 8 Union Territories equally without defaulting to Bengaluru, Delhi, or Mumbai, and do not force India when clues point elsewhere.\n"
         "5. NEVER INVENT COORDINATES: Always set latitude and longitude to null.\n\n"
         "Respond with a STRICT JSON object only (no markdown fences):\n"
         "If uncertain or unidentifiable:\n"
@@ -1281,6 +1328,7 @@ def call_gemini_vision(image_bytes, mime_type, api_key, city_filter=''):
         '  "status": "uncertain",\n'
         '  "identified": false,\n'
         '  "city_explicitly_visible": false,\n'
+        '  "landmark_type": "other",\n'
         '  "visible_text": [],\n'
         '  "location_name": "Uncertain Location",\n'
         '  "landmark": "",\n'
@@ -1289,7 +1337,7 @@ def call_gemini_vision(image_bytes, mime_type, api_key, city_filter=''):
         '  "country": "",\n'
         '  "latitude": null,\n'
         '  "longitude": null,\n'
-        '  "confidence": 15,\n'
+        '  "confidence": 20,\n'
         '  "uncertainty_reason": "Clear explanation of why the location cannot be reliably determined.",\n'
         '  "visual_evidence": ["Specific observation of what is visible and why it lacks geographic clues"],\n'
         '  "alternative_matches": []\n'
@@ -1299,21 +1347,22 @@ def call_gemini_vision(image_bytes, mime_type, api_key, city_filter=''):
         '  "status": "identified",\n'
         '  "identified": true,\n'
         '  "city_explicitly_visible": false,\n'
-        '  "visible_text": ["Exact readable text on signage or boards"],\n'
+        '  "landmark_type": "temple_math | mall_commercial | college_school | monument_fort | street_market | nature_landscape | other",\n'
+        '  "visible_text": ["Exact readable text on permanent signage or boards"],\n'
         '  "location_name": "Full place or landmark name",\n'
-        '  "landmark": "Specific landmark, mall, college, or shop name",\n'
+        '  "landmark": "Specific landmark, mall, college, temple, or shop name",\n'
         '  "city": "Most likely city, town, or village",\n'
         '  "state": "State or Union Territory / province name",\n'
         '  "country": "Country name",\n'
         '  "latitude": null,\n'
         '  "longitude": null,\n'
-        '  "confidence": 82,\n'
-        '  "reasoning": "Concise explanation of visual clues and any city ambiguity.",\n'
+        '  "confidence": 75,\n'
+        '  "reasoning": "Concise explanation of visual clues, landmark type, and any uncertainty.",\n'
         '  "visual_evidence": ["Concrete clue visible directly in the image"],\n'
         '  "uncertainty_reason": "",\n'
         '  "alternative_matches": [\n'
-        '    {"name": "Candidate 1", "landmark": "Landmark", "city": "City A", "state": "State/UT", "country": "India", "confidence": 80, "reason": "Why plausible"},\n'
-        '    {"name": "Candidate 2", "landmark": "Landmark", "city": "City B", "state": "State/UT", "country": "India", "confidence": 72, "reason": "Why also plausible"}\n'
+        '    {"name": "Candidate 1", "landmark": "Landmark", "landmark_type": "other", "city": "City A", "state": "State/UT", "country": "India", "confidence": 70, "reason": "Why plausible"},\n'
+        '    {"name": "Candidate 2", "landmark": "Landmark", "landmark_type": "other", "city": "City B", "state": "State/UT", "country": "India", "confidence": 60, "reason": "Why also plausible"}\n'
         '  ]\n'
         "}"
     )
@@ -1376,6 +1425,7 @@ def call_gemini_vision(image_bytes, mime_type, api_key, city_filter=''):
                             loc_name = str(model_json.get('location_name', landmark or 'Identified Place')).strip()
                             visible_text = [str(v).strip() for v in (model_json.get('visible_text') or []) if str(v).strip()]
                             city_explicit = bool(model_json.get('city_explicitly_visible', False))
+                            landmark_type = str(model_json.get('landmark_type') or 'other').strip()
                             evidence = model_json.get('visual_evidence') or []
                             alternatives = model_json.get('alternative_matches') or []
                             reasoning = str(model_json.get('reasoning') or '').strip()
@@ -1385,6 +1435,7 @@ def call_gemini_vision(image_bytes, mime_type, api_key, city_filter=''):
                             primary_candidate = {
                                 "name": loc_name,
                                 "landmark": landmark or loc_name,
+                                "landmark_type": landmark_type,
                                 "city": city,
                                 "state": state,
                                 "country": country,
@@ -1397,7 +1448,7 @@ def call_gemini_vision(image_bytes, mime_type, api_key, city_filter=''):
                                     candidate_pool.append(alt)
 
                             # Return explicit uncertain result when AI cannot reliably identify place
-                            if not is_identified or confidence < 50 or (not loc_name and not city and not state):
+                            if not is_identified or confidence < 52 or (not loc_name and not city and not state):
                                 return {
                                     "success": False,
                                     "status": "uncertain",
@@ -1499,17 +1550,17 @@ def call_gemini_vision(image_bytes, mime_type, api_key, city_filter=''):
                                 cand_conf = float(matched_cand.get("confidence") or confidence)
 
                                 if google_verified:
-                                    calibrated_conf = round(min(max(0.55 * cand_conf + 0.42 * ev_score, 62.0), 94.0), 1)
+                                    calibrated_conf = round(min(max(0.55 * cand_conf + 0.40 * ev_score, 65.0), 93.0), 1)
                                     verification_status = "AI_ESTIMATE_VALIDATED_PLACE"
                                     reason_summary = (
                                         f"{validated.get('match_reason')}. {reasoning or ''}"
                                     ).strip()
                                 else:
-                                    calibrated_conf = round(min(max(0.50 * cand_conf + 0.35 * ev_score, 58.0), 82.0), 1)
+                                    calibrated_conf = round(min(max(0.48 * cand_conf + 0.34 * ev_score, 55.0), 78.0), 1)
                                     verification_status = "AI_ESTIMATE_OSM_MATCH"
                                     reason_summary = (
-                                        f"Name & clue match via {provider_name} ({validated.get('match_reason')}); unverified by Google Places/EXIF GPS."
-                                    )
+                                        f"{validated.get('match_reason')} (unverified by Google Places/EXIF GPS). {reasoning or ''}"
+                                    ).strip()
 
                                 display_name = resolved_place if (not final_city or final_city.lower() in resolved_place.lower()) else f"{resolved_place}, {final_city}"
 
