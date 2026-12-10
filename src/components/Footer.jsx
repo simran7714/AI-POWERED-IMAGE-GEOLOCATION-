@@ -64,21 +64,25 @@ export default function Footer() {
               Engine Specifications
             </h4>
             <ul className="space-y-2 text-xs text-charcoal/70 dark:text-dark-warmwhite/70">
-              <li className="flex items-center justify-between">
+              <li className="flex items-center justify-between gap-2">
                 <span>Spatial Projection:</span>
                 <span className="font-mono font-semibold text-charcoal dark:text-dark-warmwhite">WGS-84 / Web Mercator</span>
               </li>
-              <li className="flex items-center justify-between">
-                <span>EXIF Hardware Extractor:</span>
-                <span className="font-mono text-sage dark:text-dark-sage">Active (Client-side)</span>
+              <li className="flex items-center justify-between gap-2">
+                <span>EXIF GPS Extractor:</span>
+                <span className="font-mono text-sage dark:text-dark-sage">Pillow (Flask) & exifr</span>
               </li>
-              <li className="flex items-center justify-between">
-                <span>Cartography Source:</span>
-                <span className="font-mono text-charcoal dark:text-dark-warmwhite">OpenStreetMap & Satellite</span>
+              <li className="flex items-center justify-between gap-2">
+                <span>Vision AI & Validation:</span>
+                <span className="font-mono text-charcoal dark:text-dark-warmwhite">Gemini AI + Places & Geocoding</span>
               </li>
-              <li className="flex items-center justify-between">
-                <span>Inference Architecture:</span>
-                <span className="font-mono text-sage dark:text-dark-sage">Flask & Python 3.11</span>
+              <li className="flex items-center justify-between gap-2">
+                <span>Map & Routing Engine:</span>
+                <span className="font-mono text-charcoal dark:text-dark-warmwhite">Google Maps JS & Routes API</span>
+              </li>
+              <li className="flex items-center justify-between gap-2">
+                <span>Backend & Database:</span>
+                <span className="font-mono text-sage dark:text-dark-sage">Flask (Python 3.11) & Supabase</span>
               </li>
             </ul>
           </div>

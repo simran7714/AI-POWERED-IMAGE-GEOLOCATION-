@@ -580,6 +580,7 @@ export default function MapExplorer({ locationData, darkMode }) {
     if (!map || !gmaps || !mapReady) return
 
     clearRouteLayers()
+    setInspectedCoords(null)
     setRouteInfo(null)
     setRouteError(null)
 

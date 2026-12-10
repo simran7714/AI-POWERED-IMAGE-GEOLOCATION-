@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import Navbar from './components/Navbar'
 import Hero from './components/Hero'
 import HowItWorks from './components/HowItWorks'
@@ -19,6 +19,24 @@ export default function App() {
   const [activeLocation, setActiveLocation] = useState(null)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [backendStatus, setBackendStatus] = useState({ online: false })
+  const [autoAdvanceSeconds, setAutoAdvanceSeconds] = useState(null)
+  const autoAdvanceIntervalRef = useRef(null)
+
+  const clearAutoAdvanceTimer = () => {
+    if (autoAdvanceIntervalRef.current) {
+      clearInterval(autoAdvanceIntervalRef.current)
+      autoAdvanceIntervalRef.current = null
+    }
+    setAutoAdvanceSeconds(null)
+  }
+
+  useEffect(() => {
+    return () => {
+      if (autoAdvanceIntervalRef.current) {
+        clearInterval(autoAdvanceIntervalRef.current)
+      }
+    }
+  }, [])
 
   // Apply dark mode class to <html> element
   useEffect(() => {
@@ -54,14 +72,23 @@ export default function App() {
 
   const handleAnalysisComplete = (result) => {
     setActiveLocation(result)
-    // Smooth scroll to Map Explorer section after analysis finishes
-    if (result) {
-      setTimeout(() => {
-        const mapEl = document.getElementById('map-explorer')
-        if (mapEl) {
-          mapEl.scrollIntoView({ behavior: 'smooth' })
+    clearAutoAdvanceTimer()
+    // Wait 5 seconds so user can review/click options; automatically advance to Map Explorer if idle
+    if (result && result.success && result.coordinates) {
+      let remaining = 5
+      setAutoAdvanceSeconds(remaining)
+      autoAdvanceIntervalRef.current = setInterval(() => {
+        remaining -= 1
+        if (remaining <= 0) {
+          clearAutoAdvanceTimer()
+          const mapEl = document.getElementById('map-explorer')
+          if (mapEl) {
+            mapEl.scrollIntoView({ behavior: 'smooth' })
+          }
+        } else {
+          setAutoAdvanceSeconds(remaining)
         }
-      }, 600)
+      }, 1000)
     }
   }
 
@@ -98,6 +125,8 @@ export default function App() {
           onAnalysisComplete={handleAnalysisComplete}
           backendStatus={backendStatus}
           selectedHistoryItem={activeLocation}
+          autoAdvanceSeconds={autoAdvanceSeconds}
+          onCancelAutoAdvance={clearAutoAdvanceTimer}
         />
 
         {/* Interactive Map Explorer & Directions */}
