@@ -142,9 +142,11 @@ export default function HistoryModal({ isOpen, onClose, onSelectResult }) {
                     <h4 className="text-sm font-bold text-charcoal dark:text-dark-warmwhite truncate">
                       {item.locationName}
                     </h4>
-                    <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-sage/15 text-sage font-bold shrink-0">
-                      {item.confidenceScore}%
-                    </span>
+                    {item.confidenceScore !== null && item.confidenceScore !== undefined && !Number.isNaN(Number(item.confidenceScore)) && (
+                      <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-sage/15 text-sage font-bold shrink-0">
+                        {item.confidenceScore}%
+                      </span>
+                    )}
                   </div>
                   <p className="text-xs text-charcoal/70 dark:text-dark-warmwhite/70 truncate">
                     {item.region || `${item.coordinates?.latitude?.toFixed(4)}, ${item.coordinates?.longitude?.toFixed(4)}`}

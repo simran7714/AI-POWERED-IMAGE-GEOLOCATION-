@@ -17,9 +17,13 @@ import {
   LocateFixed,
   Loader2,
   AlertCircle,
-  X
+  X,
+  Star,
+  Phone,
+  Search,
+  Building2
 } from 'lucide-react'
-import { computeRoute } from '../services/api'
+import { computeRoute, loadGoogleMapsSdk, fetchGoogleLocationContents } from '../services/api'
 
 const INDIA_BOUNDS = {
   south: 6.5,
@@ -118,62 +122,15 @@ function createMarkerIcon(gmaps, isDark = false, variant = 'target') {
   }
 }
 
-function loadGoogleMapsSdk(apiKey) {
-  if (window.google?.maps?.Map) {
-    return Promise.resolve(window.google.maps)
-  }
+const PLACE_EXPLORER_CATEGORIES = [
+  { id: 'all', label: 'All Highlights' },
+  { id: 'landmarks', label: 'Landmarks & Temples' },
+  { id: 'markets', label: 'Markets & Shops' },
+  { id: 'civic', label: 'Transit & Civic' },
+  { id: 'nearby', label: 'Nearby Spots' }
+]
 
-  if (!apiKey) {
-    return Promise.reject(
-      new Error('Google Maps API key (VITE_GOOGLE_MAPS_API_KEY) is not configured.')
-    )
-  }
-
-  if (window.__geolocateGoogleMapsPromise) {
-    return window.__geolocateGoogleMapsPromise
-  }
-
-  window.__geolocateGoogleMapsPromise = new Promise((resolve, reject) => {
-    const existingScript = document.querySelector('script[data-google-maps-sdk="true"]')
-    if (existingScript) {
-      existingScript.addEventListener('load', () => {
-        if (window.google?.maps?.Map) {
-          resolve(window.google.maps)
-        } else {
-          reject(new Error('Google Maps JavaScript API loaded without Map constructor.'))
-        }
-      })
-      existingScript.addEventListener('error', () => {
-        window.__geolocateGoogleMapsPromise = null
-        reject(new Error('Failed to load Google Maps JavaScript API script.'))
-      })
-      return
-    }
-
-    const script = document.createElement('script')
-    script.dataset.googleMapsSdk = 'true'
-    script.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(apiKey)}&libraries=places`
-    script.async = true
-    script.defer = true
-    script.onload = () => {
-      if (window.google?.maps?.Map) {
-        resolve(window.google.maps)
-      } else {
-        window.__geolocateGoogleMapsPromise = null
-        reject(new Error('Google Maps JavaScript API failed to initialize.'))
-      }
-    }
-    script.onerror = () => {
-      window.__geolocateGoogleMapsPromise = null
-      reject(new Error('Network error loading Google Maps JavaScript API.'))
-    }
-    document.head.appendChild(script)
-  })
-
-  return window.__geolocateGoogleMapsPromise
-}
-
-export default function MapExplorer({ locationData, darkMode }) {
+export default function MapExplorer({ locationData, darkMode, onSelectPlace }) {
   const mapContainerRef = useRef(null)
   const mapInstanceRef = useRef(null)
   const infoWindowRef = useRef(null)
@@ -198,6 +155,14 @@ export default function MapExplorer({ locationData, darkMode }) {
   const [routeError, setRouteError] = useState(null)
   const [routeInfo, setRouteInfo] = useState(null)
 
+  // Google Location Contents & Area Explorer state
+  const [explorerArea, setExplorerArea] = useState('Gadag, Karnataka')
+  const [explorerQuery, setExplorerQuery] = useState('')
+  const [explorerCategory, setExplorerCategory] = useState('all')
+  const [explorerLoading, setExplorerLoading] = useState(false)
+  const [explorerError, setExplorerError] = useState('')
+  const [explorerData, setExplorerData] = useState({ areaOverview: null, places: [] })
+
   const parsedTargetLat = locationData?.coordinates ? Number(locationData.coordinates.latitude) : NaN
   const parsedTargetLng = locationData?.coordinates ? Number(locationData.coordinates.longitude) : NaN
   const hasResult = Boolean(locationData?.coordinates && isValidLatLng(parsedTargetLat, parsedTargetLng))
@@ -216,19 +181,27 @@ export default function MapExplorer({ locationData, darkMode }) {
     ? parsedTargetLng
     : (hasInspected ? Number(inspectedCoords.longitude) : INDIA_CENTER.lng)
 
-  const displayConfidence = (() => {
-    if (!hasResult) return null
-    const raw = locationData.confidenceScore !== undefined && locationData.confidenceScore !== null
-      ? Number(locationData.confidenceScore)
-      : (locationData.verified ? 99.8 : 75)
-    return locationData.verified ? raw : Math.min(raw, 95)
-  })()
-
   const isCityFallback = Boolean(
     locationData &&
     (locationData.verificationStatus === 'UNVERIFIED_CITY_ESTIMATE' ||
       locationData.matchPrecision === 'city_fallback')
   )
+  const isGoogleValidated = Boolean(
+    locationData &&
+    !locationData.verified &&
+    !isCityFallback &&
+    (locationData.placeVerifiedByGoogle || locationData.verificationStatus === 'AI_ESTIMATE_VALIDATED_PLACE')
+  )
+
+  const displayConfidence = (() => {
+    if (!hasResult) return null
+    if (locationData.confidenceScore === undefined || locationData.confidenceScore === null) {
+      return locationData.verified ? 99.8 : null
+    }
+    const raw = Number(locationData.confidenceScore)
+    if (Number.isNaN(raw)) return null
+    return locationData.verified ? raw : Math.min(raw, isGoogleValidated ? 93 : 76)
+  })()
 
   // Refs synced with latest state for map click listener
   const isPickingOriginRef = useRef(isPickingOrigin)
@@ -244,6 +217,10 @@ export default function MapExplorer({ locationData, darkMode }) {
   useEffect(() => { travelModeRef.current = travelMode }, [travelMode])
 
   const openLocationInGoogleMaps = (latArg, lngArg) => {
+    if (latArg === undefined && lngArg === undefined && hasResult && locationData?.googlePlaceDetails?.googleMapsUri) {
+      window.open(locationData.googlePlaceDetails.googleMapsUri, '_blank', 'noopener,noreferrer')
+      return
+    }
     const lat = latArg !== undefined ? Number(latArg) : activeLat
     const lng = lngArg !== undefined ? Number(lngArg) : activeLng
     if (!isValidLatLng(lat, lng)) {
@@ -251,6 +228,113 @@ export default function MapExplorer({ locationData, darkMode }) {
       return
     }
     window.open(buildGoogleMapsSearchUrl(lat, lng), '_blank', 'noopener,noreferrer')
+  }
+
+  const loadAreaLocationContents = async (areaOverride, categoryOverride, searchOverride, latOverride, lngOverride) => {
+    const targetArea = String(areaOverride !== undefined ? areaOverride : explorerArea).trim()
+    const targetCategory = categoryOverride !== undefined ? categoryOverride : explorerCategory
+    const targetSearch = String(searchOverride !== undefined ? searchOverride : explorerQuery).trim()
+    const targetLat = latOverride !== undefined ? latOverride : (hasResult ? parsedTargetLat : null)
+    const targetLng = lngOverride !== undefined ? lngOverride : (hasResult ? parsedTargetLng : null)
+
+    if (!targetArea && (targetLat === null || targetLng === null)) return
+
+    setExplorerLoading(true)
+    setExplorerError('')
+    const res = await fetchGoogleLocationContents({
+      areaQuery: targetArea,
+      searchQuery: targetSearch,
+      latitude: targetLat,
+      longitude: targetLng,
+      category: targetCategory
+    })
+    setExplorerLoading(false)
+
+    if (!res.success && res.error) {
+      setExplorerError(res.error)
+    }
+    setExplorerData({
+      areaOverview: res.areaOverview || null,
+      places: res.places || []
+    })
+  }
+
+  // Sync area explorer when locationData updates, or load Gadag, Karnataka initially
+  useEffect(() => {
+    const cityLabel = [locationData?.city || locationData?.cityFilter, locationData?.state]
+      .filter(Boolean)
+      .join(', ')
+    const nextArea = cityLabel || 'Gadag, Karnataka'
+    setExplorerArea(nextArea)
+    setExplorerQuery('')
+    loadAreaLocationContents(
+      nextArea,
+      explorerCategory,
+      '',
+      hasResult ? parsedTargetLat : null,
+      hasResult ? parsedTargetLng : null
+    )
+  }, [locationData?.city, locationData?.cityFilter, locationData?.state, hasResult, parsedTargetLat, parsedTargetLng])
+
+  const handlePlotGooglePlace = (placeItem) => {
+    if (!placeItem || typeof placeItem.latitude !== 'number' || typeof placeItem.longitude !== 'number') return
+    const lat = Number(placeItem.latitude.toFixed(6))
+    const lng = Number(placeItem.longitude.toFixed(6))
+    const finalCity = placeItem.city || explorerArea.split(',')[0].trim()
+    const finalState = placeItem.state || ''
+    const finalCountry = placeItem.country || 'India'
+    const region = [finalCity, finalState, finalCountry].filter(Boolean).join(', ')
+    const title = placeItem.placeName || 'Google Place'
+    const displayTitle = finalCity && !title.toLowerCase().includes(finalCity.toLowerCase())
+      ? `${title}, ${finalCity}`
+      : title
+
+    const placeReport = {
+      success: true,
+      status: 'identified',
+      source: 'GOOGLE_PLACES_EXPLORER',
+      sourceType: 'GOOGLE_PLACES',
+      locationName: displayTitle,
+      landmark: title,
+      city: finalCity,
+      state: finalState,
+      country: finalCountry,
+      formattedAddress: placeItem.formattedAddress || region,
+      region,
+      coordinates: {
+        latitude: lat,
+        longitude: lng,
+        altitude: null
+      },
+      withinIndia: true,
+      geographicClassification: 'Within India Geographic Bounds',
+      placeValidated: true,
+      placeVerifiedByGoogle: true,
+      validationProvider: placeItem.provider || 'Google Places (New) API',
+      googlePlaceDetails: placeItem.googlePlaceDetails || null,
+      confidenceScore: 93,
+      verified: false,
+      isEstimate: false,
+      matchPrecision: 'exact_place',
+      verificationStatus: 'AI_ESTIMATE_VALIDATED_PLACE',
+      resultReason: `Selected verified Google Place '${title}' (${placeItem.formattedAddress || region}).`,
+      verificationFacts: [
+        `Provider: ${placeItem.provider || 'Google Places (New) API'} (Geographically Verified)`,
+        `Coordinates: ${lat.toFixed(5)}°, ${lng.toFixed(5)}°`,
+        placeItem.formattedAddress ? `Address: ${placeItem.formattedAddress}` : ''
+      ].filter(Boolean),
+      aiVisualClues: placeItem.googlePlaceDetails?.editorialSummary
+        ? [placeItem.googlePlaceDetails.editorialSummary]
+        : [],
+      detectionMethod: 'Google Places (New) Area Explorer'
+    }
+
+    if (typeof onSelectPlace === 'function') {
+      onSelectPlace(placeReport)
+    } else if (mapInstanceRef.current) {
+      mapInstanceRef.current.panTo({ lat, lng })
+      mapInstanceRef.current.setZoom(16)
+    }
   }
 
   const clearRouteLayers = () => {
@@ -369,6 +453,8 @@ export default function MapExplorer({ locationData, darkMode }) {
     const googleMapsKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim()
 
     window.gm_authFailure = () => {
+      window.__geolocateGoogleMapsAuthError = true
+      window.dispatchEvent(new CustomEvent('geolocate-gmaps-auth-failure'))
       if (!isCancelled) {
         setMapLoadError(
           'Google Maps JavaScript API rejected VITE_GOOGLE_MAPS_API_KEY (check API enablement or HTTP referrer restrictions).'
@@ -609,7 +695,7 @@ export default function MapExplorer({ locationData, darkMode }) {
       const mapsUrl = buildGoogleMapsSearchUrl(lat, lng)
       const badgeText = locationData.verified
         ? 'Verified EXIF GPS'
-        : (isCityFallback ? 'Unverified City Estimate' : 'AI Estimate')
+        : (isGoogleValidated ? 'Google-Verified Match' : 'OSM Boundary Estimate (Unverified)')
       const safeTitle = escapeHtml(locationData.locationName || 'Identified Location')
       const safeRegion = escapeHtml(locationData.region || '')
 
@@ -618,7 +704,7 @@ export default function MapExplorer({ locationData, darkMode }) {
         infoWindowRef.current.setContent(`
           <div style="font-family: inherit; padding: 4px; color: #252722; max-width: 240px;">
             <b style="font-size: 14px; display: block; margin-bottom: 3px;">${safeTitle}</b>
-            <span style="font-size: 10px; font-weight: 700; text-transform: uppercase; color: ${locationData.verified ? '#15803d' : '#b45309'}; display: block; margin-bottom: 4px;">${badgeText}</span>
+            <span style="font-size: 10px; font-weight: 700; text-transform: uppercase; color: ${locationData.verified || isGoogleValidated ? '#15803d' : '#b45309'}; display: block; margin-bottom: 4px;">${badgeText}</span>
             <span style="font-size: 11px; color: #555; font-family: monospace; display: block;">${lat.toFixed(6)}°, ${lng.toFixed(6)}°</span>
             ${safeRegion ? `<div style="font-size: 11px; color: #444; margin-top: 3px;">${safeRegion}</div>` : ''}
             <a href="${mapsUrl}" target="_blank" rel="noopener noreferrer" style="display: inline-block; margin-top: 6px; font-size: 11px; font-weight: 700; color: #3b5d3a; text-decoration: underline;">Open in Google Maps ↗</a>
@@ -636,11 +722,11 @@ export default function MapExplorer({ locationData, darkMode }) {
       const circle = new gmaps.Circle({
         map,
         center: { lat, lng },
-        radius: locationData.verified ? 200 : (isCityFallback ? 1500 : 600),
-        strokeColor: darkMode ? '#A2B49A' : '#5F7758',
+        radius: locationData.verified ? 200 : (isGoogleValidated ? 350 : (isCityFallback ? 1500 : 600)),
+        strokeColor: darkModeRef.current ? '#A2B49A' : '#5F7758',
         strokeOpacity: 0.7,
         strokeWeight: 1.5,
-        fillColor: darkMode ? '#A2B49A' : '#82947C',
+        fillColor: darkModeRef.current ? '#A2B49A' : '#82947C',
         fillOpacity: 0.14,
         clickable: false
       })
@@ -657,7 +743,22 @@ export default function MapExplorer({ locationData, darkMode }) {
         circleRef.current = null
       }
     }
-  }, [locationData, hasResult, parsedTargetLat, parsedTargetLng, isCityFallback, darkMode, mapReady])
+  }, [locationData, hasResult, parsedTargetLat, parsedTargetLng, isCityFallback, isGoogleValidated, mapReady])
+
+  // Refresh marker/circle theme styling on darkMode change without clearing active route or zoom
+  useEffect(() => {
+    const gmaps = window.google?.maps
+    if (!gmaps || !mapReady) return
+    if (markerRef.current) markerRef.current.setIcon(createMarkerIcon(gmaps, darkMode, 'target'))
+    if (inspectMarkerRef.current) inspectMarkerRef.current.setIcon(createMarkerIcon(gmaps, darkMode, 'inspect'))
+    if (originMarkerRef.current) originMarkerRef.current.setIcon(createMarkerIcon(gmaps, darkMode, 'origin'))
+    if (circleRef.current) {
+      circleRef.current.setOptions({
+        strokeColor: darkMode ? '#A2B49A' : '#5F7758',
+        fillColor: darkMode ? '#A2B49A' : '#82947C'
+      })
+    }
+  }, [darkMode, mapReady])
 
   const handleCopyCoords = () => {
     const text = `${activeLat.toFixed(6)}, ${activeLng.toFixed(6)}`
@@ -911,8 +1012,8 @@ export default function MapExplorer({ locationData, darkMode }) {
                             : 'bg-amber-500/15 text-amber-700 dark:text-amber-400 border-amber-500/30')
                       }`}>
                       {locationData.verified
-                        ? 'Exact EXIF GPS'
-                        : (isCityFallback ? 'Unverified City Estimate' : 'AI Estimate')}
+                        ? 'Verified EXIF GPS'
+                        : (isGoogleValidated ? 'Google-Verified Match' : 'OSM Boundary Estimate (Unverified)')}
                     </span>
                   )}
                 </div>
@@ -924,9 +1025,71 @@ export default function MapExplorer({ locationData, darkMode }) {
                 </h3>
                 <p className="text-xs text-charcoal/65 dark:text-dark-warmwhite/65">
                   {hasResult
-                    ? (locationData.region || locationData.formattedAddress)
+                    ? (locationData.formattedAddress || locationData.region)
                     : (hasInspected ? 'User-selected point on Google Maps' : 'Click anywhere on the map or analyze an image above to pinpoint location.')}
                 </p>
+
+                {hasResult && locationData.googlePlaceDetails && (
+                  <div className="mt-2 p-3 rounded-xl bg-cream/65 dark:bg-dark-charcoal/65 border border-sage/35 dark:border-dark-sage/30 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {locationData.googlePlaceDetails.category && (
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-sage/15 text-sage dark:text-dark-sage font-semibold">
+                            {locationData.googlePlaceDetails.category}
+                          </span>
+                        )}
+                        {locationData.googlePlaceDetails.businessStatus === 'OPERATIONAL' && (
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-semibold">
+                            Operational
+                          </span>
+                        )}
+                      </div>
+                      {locationData.googlePlaceDetails.rating != null && (
+                        <span className="inline-flex items-center gap-1 text-xs font-bold text-amber-600 dark:text-amber-400 font-mono">
+                          <Star className="w-3.5 h-3.5 fill-amber-500 text-amber-500" />
+                          <span>{locationData.googlePlaceDetails.rating}</span>
+                          {locationData.googlePlaceDetails.userRatingCount != null && (
+                            <span className="text-[10px] font-normal text-charcoal/60 dark:text-dark-warmwhite/60">
+                              ({locationData.googlePlaceDetails.userRatingCount.toLocaleString()})
+                            </span>
+                          )}
+                        </span>
+                      )}
+                    </div>
+                    {locationData.googlePlaceDetails.editorialSummary && (
+                      <p className="text-[11px] text-charcoal/80 dark:text-dark-warmwhite/80 leading-snug">
+                        {locationData.googlePlaceDetails.editorialSummary}
+                      </p>
+                    )}
+                    {Array.isArray(locationData.googlePlaceDetails.openingHours) && locationData.googlePlaceDetails.openingHours.length > 0 && (
+                      <div className="flex items-start gap-1.5 text-[11px] text-charcoal/70 dark:text-dark-warmwhite/70">
+                        <Clock className="w-3 h-3 text-sage shrink-0 mt-0.5" />
+                        <span>{locationData.googlePlaceDetails.openingHours[0]}</span>
+                      </div>
+                    )}
+                    {(locationData.googlePlaceDetails.phone || locationData.googlePlaceDetails.websiteUri) && (
+                      <div className="flex items-center gap-3 flex-wrap text-[11px] pt-0.5">
+                        {locationData.googlePlaceDetails.phone && (
+                          <span className="inline-flex items-center gap-1 font-mono text-charcoal/70 dark:text-dark-warmwhite/70">
+                            <Phone className="w-3 h-3 text-sage" />
+                            {locationData.googlePlaceDetails.phone}
+                          </span>
+                        )}
+                        {locationData.googlePlaceDetails.websiteUri && (
+                          <a
+                            href={locationData.googlePlaceDetails.websiteUri}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 font-semibold text-sage dark:text-dark-sage hover:underline"
+                          >
+                            <span>Website</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Coordinates Card */}
@@ -961,28 +1124,45 @@ export default function MapExplorer({ locationData, darkMode }) {
                 )}
               </div>
 
-              {/* Details & Confidence Indicator (if result present) */}
+              {/* Details & Confidence Indicator (only when valid verified confidence exists) */}
               {hasResult && (
                 <div className="space-y-4">
-                  <div>
-                    <div className="flex justify-between text-xs mb-1.5">
-                      <span className="text-charcoal/70 dark:text-dark-warmwhite/70 font-medium">
-                        {locationData.verified ? 'GPS Confidence' : 'AI Estimate Confidence'}
-                      </span>
-                      <span className="font-mono font-bold text-sage dark:text-dark-sage">{displayConfidence}%</span>
+                  {displayConfidence !== null && (
+                    <div>
+                      <div className="flex justify-between text-xs mb-1.5">
+                        <span className="text-charcoal/70 dark:text-dark-warmwhite/70 font-medium">
+                          {locationData.verified
+                            ? 'GPS Precision'
+                            : (isGoogleValidated ? 'Verified Match Confidence' : 'Estimate Confidence (Unverified)')}
+                        </span>
+                        <span className="font-mono font-bold text-sage dark:text-dark-sage">{displayConfidence}%</span>
+                      </div>
+                      <div className="w-full h-2 rounded-full bg-softgrey dark:bg-dark-charcoal overflow-hidden">
+                        <div
+                          className="h-full bg-sage dark:bg-dark-sage rounded-full transition-all duration-500"
+                          style={{ width: `${Math.min(Math.max(displayConfidence, 0), 100)}%` }}
+                        />
+                      </div>
                     </div>
-                    <div className="w-full h-2 rounded-full bg-softgrey dark:bg-dark-charcoal overflow-hidden">
-                      <div
-                        className="h-full bg-sage dark:bg-dark-sage rounded-full transition-all duration-500"
-                        style={{ width: `${Math.min(Math.max(displayConfidence || 0, 0), 100)}%` }}
-                      />
-                    </div>
-                  </div>
+                  )}
 
-                  {locationData.resultReason && (
-                    <div className="p-2.5 rounded-xl bg-cream/60 dark:bg-dark-charcoal/60 border border-softgrey/60 dark:border-dark-border text-[11px] text-charcoal/75 dark:text-dark-warmwhite/75 leading-relaxed">
-                      <span className="font-semibold text-charcoal dark:text-dark-warmwhite block mb-0.5">Reason:</span>
-                      {locationData.resultReason}
+                  {((locationData.verificationFacts && locationData.verificationFacts.length > 0) || locationData.resultReason) && (
+                    <div className="p-2.5 rounded-xl bg-cream/60 dark:bg-dark-charcoal/60 border border-softgrey/60 dark:border-dark-border text-[11px] text-charcoal/80 dark:text-dark-warmwhite/80 leading-relaxed space-y-0.5">
+                      <span className="font-semibold text-sage dark:text-dark-sage block">
+                        {locationData.verified || isGoogleValidated ? 'Verification Facts:' : 'Lookup Evidence:'}
+                      </span>
+                      {(locationData.verificationFacts?.length > 0 ? locationData.verificationFacts : [locationData.resultReason]).slice(0, 2).map((line, i) => (
+                        <div key={i}>• {line}</div>
+                      ))}
+                    </div>
+                  )}
+
+                  {(locationData.aiVisualClues?.length > 0 || locationData.visualClues?.length > 0) && (
+                    <div className="p-2.5 rounded-xl bg-ivory/70 dark:bg-dark-charcoal/40 border border-softgrey/50 dark:border-dark-border text-[11px] text-charcoal/75 dark:text-dark-warmwhite/75 leading-relaxed space-y-0.5">
+                      <span className="font-semibold text-charcoal dark:text-dark-warmwhite block">AI Visual Clues:</span>
+                      {(locationData.aiVisualClues || locationData.visualClues).slice(0, 2).map((clue, i) => (
+                        <div key={i}>• {clue}</div>
+                      ))}
                     </div>
                   )}
 
@@ -1177,6 +1357,223 @@ export default function MapExplorer({ locationData, darkMode }) {
 
           </div>
 
+        </div>
+
+        {/* Google Location Contents & Area Explorer */}
+        <div className="mt-10 rounded-3xl bg-white dark:bg-dark-graphite border border-softgrey dark:border-dark-border p-6 sm:p-8 shadow-warm-md space-y-6">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-sage/10 dark:bg-dark-sage/15 text-[10px] font-mono font-bold uppercase tracking-wider text-sage dark:text-dark-sage">
+                <Building2 className="w-3 h-3" />
+                <span>Google Places Location Contents</span>
+              </div>
+              <h3 className="text-xl sm:text-2xl font-extrabold text-charcoal dark:text-dark-warmwhite">
+                Explore Google Location Contents: {explorerArea || 'India'}
+              </h3>
+              <p className="text-xs sm:text-sm text-charcoal/70 dark:text-dark-warmwhite/70">
+                Browse verified Google Places details, summaries, ratings, opening hours, and landmarks in Gadag or any Indian city.
+              </p>
+            </div>
+
+            {/* Area & Place Search Bar */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault()
+                loadAreaLocationContents(explorerArea, explorerCategory, explorerQuery)
+              }}
+              className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full lg:w-auto"
+            >
+              <input
+                type="text"
+                value={explorerArea}
+                onChange={(e) => setExplorerArea(e.target.value)}
+                placeholder="City / Area (e.g. Gadag, Karnataka)"
+                className="px-3.5 py-2.5 rounded-xl text-xs sm:text-sm bg-cream/60 dark:bg-dark-charcoal border border-softgrey dark:border-dark-border text-charcoal dark:text-dark-warmwhite focus:outline-none focus:ring-2 focus:ring-sage/50 sm:w-48"
+              />
+              <input
+                type="text"
+                value={explorerQuery}
+                onChange={(e) => setExplorerQuery(e.target.value)}
+                placeholder="Search place (e.g. Gadag Mart, Temple)..."
+                className="px-3.5 py-2.5 rounded-xl text-xs sm:text-sm bg-cream/60 dark:bg-dark-charcoal border border-softgrey dark:border-dark-border text-charcoal dark:text-dark-warmwhite focus:outline-none focus:ring-2 focus:ring-sage/50 sm:w-56"
+              />
+              <button
+                type="submit"
+                disabled={explorerLoading}
+                className="px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold bg-sage dark:bg-dark-sage text-white dark:text-dark-charcoal shadow-warm-sm hover:opacity-95 transition-all inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
+              >
+                {explorerLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
+                <span>Fetch Google Info</span>
+              </button>
+            </form>
+          </div>
+
+          {/* Category Filter Tabs */}
+          <div className="flex items-center gap-2 flex-wrap">
+            {PLACE_EXPLORER_CATEGORIES.map((cat) => {
+              if (cat.id === 'nearby' && !hasResult) return null
+              const active = explorerCategory === cat.id && !explorerQuery
+              return (
+                <button
+                  key={cat.id}
+                  type="button"
+                  disabled={explorerLoading}
+                  onClick={() => {
+                    setExplorerCategory(cat.id)
+                    setExplorerQuery('')
+                    loadAreaLocationContents(explorerArea, cat.id, '')
+                  }}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all border ${
+                    active
+                      ? 'bg-sage dark:bg-dark-sage text-white dark:text-dark-charcoal border-sage dark:border-dark-sage shadow-xs'
+                      : 'bg-cream/60 dark:bg-dark-charcoal text-charcoal/75 dark:text-dark-warmwhite/75 border-softgrey/80 dark:border-dark-border hover:bg-cream dark:hover:bg-dark-softblack'
+                  }`}
+                >
+                  {cat.label}
+                </button>
+              )
+            })}
+          </div>
+
+          {/* Area Overview Card */}
+          {explorerData.areaOverview && (
+            <div className="p-4 rounded-2xl bg-cream/60 dark:bg-dark-charcoal/60 border border-sage/35 dark:border-dark-sage/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-sm font-extrabold text-charcoal dark:text-dark-warmwhite">
+                    {explorerData.areaOverview.placeName}
+                  </span>
+                  <span className="text-[10px] font-mono uppercase px-2 py-0.5 rounded-full bg-sage/15 text-sage dark:text-dark-sage font-bold">
+                    Google Area Overview
+                  </span>
+                </div>
+                {explorerData.areaOverview.googlePlaceDetails?.editorialSummary && (
+                  <p className="text-xs text-charcoal/80 dark:text-dark-warmwhite/80 leading-relaxed">
+                    {explorerData.areaOverview.googlePlaceDetails.editorialSummary}
+                  </p>
+                )}
+                {explorerData.areaOverview.formattedAddress && (
+                  <p className="text-[11px] text-charcoal/65 dark:text-dark-warmwhite/65">
+                    {explorerData.areaOverview.formattedAddress} • {explorerData.areaOverview.latitude.toFixed(4)}°, {explorerData.areaOverview.longitude.toFixed(4)}°
+                  </p>
+                )}
+              </div>
+              {explorerData.areaOverview.googlePlaceDetails?.googleMapsUri && (
+                <a
+                  href={explorerData.areaOverview.googlePlaceDetails.googleMapsUri}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-white dark:bg-dark-graphite border border-softgrey dark:border-dark-border text-sage dark:text-dark-sage hover:bg-cream transition-colors shrink-0"
+                >
+                  <span>View Area on Google Maps</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              )}
+            </div>
+          )}
+
+          {/* Error Notice */}
+          {explorerError && !explorerLoading && explorerData.places.length === 0 && (
+            <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-800 dark:text-amber-300 flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{explorerError}</span>
+            </div>
+          )}
+
+          {/* Loading Skeleton / Results Grid */}
+          {explorerLoading ? (
+            <div className="py-10 flex flex-col items-center justify-center gap-2 text-charcoal/65 dark:text-dark-warmwhite/65">
+              <Loader2 className="w-6 h-6 animate-spin text-sage" />
+              <span className="text-xs font-mono">Loading Google location contents for {explorerArea}...</span>
+            </div>
+          ) : explorerData.places.length > 0 ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {explorerData.places.map((item, idx) => {
+                const details = item.googlePlaceDetails || {}
+                return (
+                  <div
+                    key={details.placeId || `${item.placeName}_${idx}`}
+                    className="p-4 rounded-2xl bg-cream/45 dark:bg-dark-charcoal/55 border border-softgrey/80 dark:border-dark-border flex flex-col justify-between gap-3 hover:border-sage/60 transition-colors"
+                  >
+                    <div className="space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <h4 className="text-sm font-extrabold text-charcoal dark:text-dark-warmwhite leading-snug">
+                            {item.placeName}
+                          </h4>
+                          <div className="flex items-center gap-1.5 flex-wrap mt-1">
+                            {details.category && (
+                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-sage/15 text-sage dark:text-dark-sage font-semibold">
+                                {details.category}
+                              </span>
+                            )}
+                            {details.businessStatus === 'OPERATIONAL' && (
+                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-semibold">
+                                Operational
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        {details.rating != null && (
+                          <span className="inline-flex items-center gap-1 text-xs font-bold text-amber-600 dark:text-amber-400 font-mono shrink-0">
+                            <Star className="w-3.5 h-3.5 fill-amber-500 text-amber-500" />
+                            <span>{details.rating}</span>
+                            {details.userRatingCount != null && (
+                              <span className="text-[10px] font-normal text-charcoal/60 dark:text-dark-warmwhite/60">
+                                ({details.userRatingCount})
+                              </span>
+                            )}
+                          </span>
+                        )}
+                      </div>
+
+                      {details.editorialSummary && (
+                        <p className="text-xs text-charcoal/80 dark:text-dark-warmwhite/80 leading-relaxed line-clamp-3">
+                          {details.editorialSummary}
+                        </p>
+                      )}
+
+                      {item.formattedAddress && (
+                        <p className="text-[11px] text-charcoal/65 dark:text-dark-warmwhite/65 leading-snug">
+                          {item.formattedAddress}
+                        </p>
+                      )}
+
+                      {Array.isArray(details.openingHours) && details.openingHours.length > 0 && (
+                        <div className="flex items-start gap-1.5 text-[11px] text-charcoal/65 dark:text-dark-warmwhite/65">
+                          <Clock className="w-3 h-3 text-sage shrink-0 mt-0.5" />
+                          <span className="truncate">{details.openingHours[0]}</span>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="pt-2.5 border-t border-softgrey/60 dark:border-dark-border flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handlePlotGooglePlace(item)}
+                        className="px-3 py-1.5 rounded-lg text-xs font-bold bg-sage dark:bg-dark-sage text-white dark:text-dark-charcoal hover:opacity-95 transition-opacity"
+                      >
+                        Plot on Map →
+                      </button>
+                      <a
+                        href={details.googleMapsUri || buildGoogleMapsSearchUrl(item.latitude, item.longitude)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-sage dark:text-dark-sage hover:underline"
+                      >
+                        <span>Google Maps</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          ) : (
+            <div className="py-8 text-center text-xs text-charcoal/60 dark:text-dark-warmwhite/60">
+              No Google Places results found for "{explorerQuery || explorerArea}". Try another search term or city.
+            </div>
+          )}
         </div>
 
       </div>

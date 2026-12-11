@@ -60,7 +60,11 @@ export default function App() {
     }
 
     verifyHealth()
-    const timer = setInterval(verifyHealth, 5000)
+    const timer = setInterval(() => {
+      if (typeof document === 'undefined' || !document.hidden) {
+        verifyHealth()
+      }
+    }, 30000)
     window.addEventListener('focus', verifyHealth)
 
     return () => {
@@ -133,6 +137,10 @@ export default function App() {
         <MapExplorer
           locationData={activeLocation}
           darkMode={darkMode}
+          onSelectPlace={(placeReport) => {
+            clearAutoAdvanceTimer()
+            setActiveLocation(placeReport)
+          }}
         />
       </main>
 
@@ -143,7 +151,10 @@ export default function App() {
       <HistoryModal
         isOpen={historyOpen}
         onClose={() => setHistoryOpen(false)}
-        onSelectResult={(item) => setActiveLocation(item)}
+        onSelectResult={(item) => {
+          clearAutoAdvanceTimer()
+          setActiveLocation(item)
+        }}
       />
 
     </div>
