@@ -5,6 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:all": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-dev.ps1",
+    "dev:open": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-dev.ps1 -OpenBrowser",
+    "dev:backend": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-dev.ps1 -BackendOnly",
     "build": "vite build",
     "preview": "vite preview"
   },

@@ -116,30 +116,6 @@ export default function HowItWorks() {
 
         </div>
 
-        {/* Workflow Summary Banner */}
-        <div className="mt-12 p-4 sm:p-5 rounded-2xl bg-white/70 dark:bg-dark-charcoal/70 border border-softgrey/80 dark:border-dark-border flex flex-col sm:flex-row items-center justify-between gap-4 text-center sm:text-left">
-          <div className="flex items-center gap-3">
-            <div className="w-8 h-8 rounded-lg bg-sage/20 text-sage dark:text-dark-sage flex items-center justify-center shrink-0">
-              <Navigation className="w-4 h-4" />
-            </div>
-            <div>
-              <p className="text-sm font-semibold text-charcoal dark:text-dark-warmwhite">
-                Standardized Intelligence Pipeline
-              </p>
-              <p className="text-xs text-charcoal/60 dark:text-dark-warmwhite/60">
-                Upload Image → Analyze Image → Identify Place → Retrieve Location → Display on Map → Get Directions
-              </p>
-            </div>
-          </div>
-          <a
-            href="#image-analysis"
-            className="text-xs font-semibold font-mono text-sage dark:text-dark-sage hover:underline flex items-center gap-1"
-          >
-            <span>Execute Analysis</span>
-            <ArrowRight className="w-3.5 h-3.5" />
-          </a>
-        </div>
-
       </div>
     </section>
   )

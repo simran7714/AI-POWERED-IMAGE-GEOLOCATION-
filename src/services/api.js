@@ -373,6 +373,16 @@ const generateNameVariantsJS = (name) => {
   if (/\bst\.?\b/i.test(base)) variants.push(base.replace(/\bst\.?\b/i, 'Saint'))
   if (/\bshri\b/i.test(base)) variants.push(base.replace(/\bshri\b/i, 'Sri'))
   else if (/\bsri\b/i.test(base)) variants.push(base.replace(/\bsri\b/i, 'Shri'))
+  const strippedHonorific = base.replace(/^(?:shri|sri|shree|ancient|historical)\s+/i, '').trim()
+  if (strippedHonorific && strippedHonorific.split(/\s+/).length >= 2) {
+    variants.push(strippedHonorific)
+  }
+  if (/eshwara\b/i.test(base)) {
+    variants.push(base.replace(/eshwara\b/gi, 'eshwar'))
+    if (strippedHonorific) variants.push(strippedHonorific.replace(/eshwara\b/gi, 'eshwar'))
+  } else if (/eshwar\b/i.test(base)) {
+    variants.push(base.replace(/eshwar\b/gi, 'eshwara'))
+  }
   const out = []
   const seen = new Set()
   for (const v of variants) {
@@ -382,7 +392,7 @@ const generateNameVariantsJS = (name) => {
       out.push(v)
     }
   }
-  return out.slice(0, 4)
+  return out.slice(0, 6)
 }
 
 const normText = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9\s]+/g, ' ').trim()
@@ -461,6 +471,42 @@ function parseFormattedAddressFallback(formattedAddress) {
   return { city, state, country }
 }
 
+function normalizeIndianStemJS(token) {
+  let t = String(token || '').toLowerCase().trim()
+  if (t.length <= 4) return t
+  t = t
+    .replace(/sh/g, 's')
+    .replace(/ee/g, 'i')
+    .replace(/oo/g, 'u')
+    .replace(/aa/g, 'a')
+    .replace(/th/g, 't')
+    .replace(/dh/g, 'd')
+    .replace(/bh/g, 'b')
+    .replace(/ph/g, 'f')
+    .replace(/kh/g, 'k')
+    .replace(/gh/g, 'g')
+  if (t.length >= 6) {
+    t = t.replace(/([a-z])\1+/g, '$1')
+  }
+  if (t.length >= 7 && t.endsWith('am')) {
+    t = t.slice(0, -2)
+  } else if (t.length >= 6 && t.endsWith('a')) {
+    t = t.slice(0, -1)
+  }
+  return t
+}
+
+function tokensMatchIndianJS(candToken, primaryTokens) {
+  if (primaryTokens.has(candToken)) return true
+  const stem = normalizeIndianStemJS(candToken)
+  if (stem.length >= 5) {
+    for (const pt of primaryTokens) {
+      if (normalizeIndianStemJS(pt) === stem) return true
+    }
+  }
+  return false
+}
+
 function scoreGoogleCandidateMatch(geo, cand, visibleText = [], cityExplicitlyVisible = false) {
   const candName = String(cand?.landmark || cand?.name || cand?.location_name || '').trim()
   const candCity = String(cand?.city || '').trim()
@@ -476,9 +522,13 @@ function scoreGoogleCandidateMatch(geo, cand, visibleText = [], cityExplicitlyVi
   if (expS && actS && !actS.includes(expS) && !expS.includes(actS)) return null
 
   if (cityExplicitlyVisible && candCity && geo.city) {
-    const nc = normText(candCity)
-    const ac = normText(geo.city)
-    if (!ac.includes(nc) && !nc.includes(ac) && !normText(geo.formattedAddress).includes(nc)) {
+    const cityVars = getAreaVariantsJS(candCity)
+    const hayCity = normText(`${geo.city || ''} ${geo.formattedAddress || ''}`)
+    const fallbackNc = normText(candCity)
+    const matchedCityVar = cityVars.length > 0
+      ? cityVars.some((v) => hayCity.includes(v))
+      : hayCity.includes(fallbackNc)
+    if (!matchedCityVar) {
       return null
     }
   }
@@ -540,10 +590,10 @@ function scoreGoogleCandidateMatch(geo, cand, visibleText = [], cityExplicitlyVi
       if (extraUnrelated.length >= 2) score -= 10
     }
   } else if (distinctive.length > 0) {
-    const hits = distinctive.filter((t) => primaryTokens.has(t))
+    const hits = distinctive.filter((t) => tokensMatchIndianJS(t, primaryTokens))
     const ratio = hits.length / distinctive.length
     if (hits.length === 0 || (distinctive.length > 1 && ratio < 0.5)) return null
-    score += 40 * ratio
+    score += 42 * ratio
   } else {
     if (!primaryNorm.includes(candNameNorm)) return null
     if (candCity && geo.city && !normText(geo.formattedAddress).includes(candCityNorm)) return null
@@ -589,7 +639,10 @@ function scoreGoogleCandidateMatch(geo, cand, visibleText = [], cityExplicitlyVi
 
 const CITY_SPELLING_EQUIV = [
   ['gadag', 'gadag betageri', 'gadag-betageri'],
-  ['hubli', 'hubballi'], ['bengaluru', 'bangalore'], ['mangaluru', 'mangalore'],
+  ['annigeri', 'annegiri'],
+  ['hubli', 'hubballi', 'hubli dharwad', 'hubballi dharwad', 'hubli-dharwad', 'hubballi-dharwad'],
+  ['panaji', 'panjim'], ['margao', 'madgaon'], ['lucknow', 'lakhnau'],
+  ['bengaluru', 'bangalore'], ['mangaluru', 'mangalore'],
   ['mysuru', 'mysore'], ['belagavi', 'belgaum'], ['kalaburagi', 'gulbarga'],
   ['shivamogga', 'shimoga'], ['tumakuru', 'tumkur'], ['ballari', 'bellary'],
   ['vijayapura', 'bijapur'], ['mumbai', 'bombay'], ['kolkata', 'calcutta'],
@@ -632,7 +685,7 @@ function cityMatchesJS(cityFilter, geo, areaBoundary = null) {
     areaBoundary.localityNames.forEach((v) => v && variants.add(v))
   }
   if (variants.size === 0) return true
-  const hay = normText(`${geo.city || ''} ${geo.formattedAddress || ''}`)
+  const hay = normText(`${geo.city || ''} ${geo.state || ''} ${geo.formattedAddress || ''}`)
   if (!hay) return false
   return [...variants].some((v) => new RegExp(`\\b${v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(hay))
 }
@@ -692,6 +745,28 @@ function getBrowserPlacesApiKey() {
   )
 }
 
+function normalizeGooglePlaceDetails(details) {
+  if (!details || typeof details !== 'object') return null
+  return {
+    placeId: details.placeId || details.place_id || '',
+    displayName: details.displayName || details.display_name || '',
+    category: details.category || '',
+    editorialSummary: details.editorialSummary || details.editorial_summary || '',
+    shortAddress: details.shortAddress || details.short_address || '',
+    formattedAddress: details.formattedAddress || details.formatted_address || '',
+    rating: details.rating ?? null,
+    userRatingCount: details.userRatingCount ?? details.user_rating_count ?? null,
+    googleMapsUri: details.googleMapsUri || details.google_maps_uri || '',
+    websiteUri: details.websiteUri || details.website_uri || '',
+    phone: details.phone || '',
+    businessStatus: details.businessStatus || details.business_status || '',
+    openingHours: Array.isArray(details.openingHours)
+      ? details.openingHours
+      : (Array.isArray(details.opening_hours) ? details.opening_hours : []),
+    types: Array.isArray(details.types) ? details.types : []
+  }
+}
+
 function mapGooglePlaceNewItem(p) {
   if (!p) return null
   const lat = Number(p.location?.latitude)
@@ -745,10 +820,15 @@ function mapGooglePlaceNewItem(p) {
   }
 }
 
+let browserPlacesDeniedUntil = 0
+
 async function searchGooglePlacesNewRest(textQuery, options = {}) {
   const apiKey = getBrowserPlacesApiKey()
   if (!apiKey || !textQuery) {
     return { items: [], denied: false, quotaExceeded: false, error: 'Missing Places API key' }
+  }
+  if (Date.now() < browserPlacesDeniedUntil) {
+    return { items: [], denied: true, quotaExceeded: false, error: 'Browser Places API key previously denied' }
   }
 
   const bodyPayload = {
@@ -768,7 +848,7 @@ async function searchGooglePlacesNewRest(textQuery, options = {}) {
   }
 
   const controller = new AbortController()
-  const timeoutId = setTimeout(() => controller.abort(), Number(options.timeoutMs || 6500))
+  const timeoutId = setTimeout(() => controller.abort(), Number(options.timeoutMs || 3500))
   try {
     const resp = await fetch('https://places.googleapis.com/v1/places:searchText', {
       method: 'POST',
@@ -785,9 +865,13 @@ async function searchGooglePlacesNewRest(textQuery, options = {}) {
     if (!resp.ok) {
       const errJson = await resp.json().catch(() => ({}))
       const msg = errJson?.error?.message || `HTTP ${resp.status}`
+      const isDenied = resp.status === 401 || resp.status === 403
+      if (isDenied) {
+        browserPlacesDeniedUntil = Date.now() + 3600000
+      }
       return {
         items: [],
-        denied: resp.status === 401 || resp.status === 403,
+        denied: isDenied,
         quotaExceeded: resp.status === 429,
         error: msg
       }
@@ -799,59 +883,6 @@ async function searchGooglePlacesNewRest(textQuery, options = {}) {
   } catch (err) {
     clearTimeout(timeoutId)
     return { items: [], denied: false, quotaExceeded: false, error: String(err?.message || err || 'Network error') }
-  }
-}
-
-async function searchNearbyGooglePlacesNewRest(latitude, longitude, options = {}) {
-  const apiKey = getBrowserPlacesApiKey()
-  const lat = Number(latitude)
-  const lng = Number(longitude)
-  if (!apiKey || !Number.isFinite(lat) || !Number.isFinite(lng)) {
-    return { items: [], denied: false, error: 'Missing key or coordinates' }
-  }
-
-  const bodyPayload = {
-    maxResultCount: Math.min(Math.max(Number(options.maxResultCount || 10), 1), 20),
-    regionCode: 'IN',
-    locationRestriction: {
-      circle: {
-        center: { latitude: lat, longitude: lng },
-        radius: Number(options.radiusMeters || 3500)
-      }
-    }
-  }
-  if (Array.isArray(options.includedTypes) && options.includedTypes.length > 0) {
-    bodyPayload.includedTypes = options.includedTypes
-  }
-
-  const controller = new AbortController()
-  const timeoutId = setTimeout(() => controller.abort(), Number(options.timeoutMs || 6500))
-  try {
-    const resp = await fetch('https://places.googleapis.com/v1/places:searchNearby', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Goog-Api-Key': apiKey,
-        'X-Goog-FieldMask': PLACES_NEW_RICH_FIELD_MASK
-      },
-      body: JSON.stringify(bodyPayload),
-      signal: controller.signal
-    })
-    clearTimeout(timeoutId)
-    if (!resp.ok) {
-      const errJson = await resp.json().catch(() => ({}))
-      return {
-        items: [],
-        denied: resp.status === 401 || resp.status === 403,
-        error: errJson?.error?.message || `HTTP ${resp.status}`
-      }
-    }
-    const data = await resp.json().catch(() => ({}))
-    const items = (data.places || []).map(mapGooglePlaceNewItem).filter(Boolean)
-    return { items, denied: false, error: '' }
-  } catch (err) {
-    clearTimeout(timeoutId)
-    return { items: [], denied: false, error: String(err?.message || err || 'Network error') }
   }
 }
 
@@ -1090,9 +1121,9 @@ function isCoordInAreaJS(lat, lng, geo, areaBoundary, areaName) {
   return true
 }
 
-async function verifyCandidatesWithGoogleMapsJS(candidates = [], visibleText = [], cityExplicitlyVisible = false, cityFilter = '') {
+async function verifyCandidatesWithGoogleMapsJS(candidates = [], visibleText = [], cityExplicitlyVisible = false, cityFilter = '', deadlineMs = Date.now() + 10000) {
   const browserPlacesKey = getBrowserPlacesApiKey()
-  const gmaps = await getGoogleMapsClient(4500)
+  const gmaps = await getGoogleMapsClient(2500)
   if ((!gmaps && !browserPlacesKey) || !Array.isArray(candidates) || candidates.length === 0) {
     return {
       verifiedMatch: null,
@@ -1305,7 +1336,11 @@ async function verifyCandidatesWithGoogleMapsJS(candidates = [], visibleText = [
   const seen = new Set()
   const seenCoords = new Set()
   const visibleCompact = (visibleText || []).map((v) => compactText(v)).join(' ')
+  const maxLiveQueries = 6
+  let liveQueryCount = 0
+  let strongMatchFound = false
 
+  const candidateQueues = []
   for (const cand of candidates) {
     const name = String(cand?.landmark || cand?.name || cand?.location_name || '').trim()
     const city = String(cand?.city || '').trim()
@@ -1331,22 +1366,33 @@ async function verifyCandidatesWithGoogleMapsJS(candidates = [], visibleText = [
     const hasDistinctiveName = distinctTokens(name).length > 0 || compactText(name).length >= 6
 
     const queryVariants = []
-    for (const nv of nameVariants) {
-      if (cityFilter) {
-        const primaryArea = cityFilter.split(',')[0].trim()
+    if (cityFilter) {
+      const primaryArea = cityFilter.split(',')[0].trim()
+      for (const nv of nameVariants) {
+        queryVariants.push({ q: [nv, primaryArea, areaBoundary?.country || 'India'].filter(Boolean).join(', '), strictCity: true })
         if (candStreet && !nv.toLowerCase().includes(candStreet.toLowerCase())) {
-          queryVariants.push({ q: [nv, candStreet, primaryArea, areaBoundary?.state, areaBoundary?.country || 'India'].filter(Boolean).join(', '), strictCity: true })
+          queryVariants.push({ q: [nv, candStreet, primaryArea, areaBoundary?.country || 'India'].filter(Boolean).join(', '), strictCity: true })
         }
-        queryVariants.push({ q: [nv, primaryArea, areaBoundary?.state, areaBoundary?.country || 'India'].filter(Boolean).join(', '), strictCity: true })
-        queryVariants.push({ q: [nv, cityFilter, 'India'].filter(Boolean).join(', '), strictCity: true })
-      } else {
-        const targetCountry = (!country || isExplicitForeignCountryJS(country)) ? 'India' : country
+        if (areaBoundary?.state && areaBoundary.state.toLowerCase() !== primaryArea.toLowerCase()) {
+          queryVariants.push({ q: [nv, primaryArea, areaBoundary.state, areaBoundary.country || 'India'].filter(Boolean).join(', '), strictCity: true })
+        }
+      }
+    } else {
+      const targetCountry = (!country || isExplicitForeignCountryJS(country)) ? 'India' : country
+      for (const nv of nameVariants) {
+        if (city) {
+          queryVariants.push({ q: `${nv}, ${city}, India`, strictCity: false })
+        } else if (state) {
+          queryVariants.push({ q: [nv, state, targetCountry].filter(Boolean).join(', '), strictCity: false })
+        }
+      }
+      for (const nv of nameVariants.slice(0, 2)) {
         if (candStreet && !nv.toLowerCase().includes(candStreet.toLowerCase())) {
           queryVariants.push({ q: [nv, candStreet, city, state, targetCountry].filter(Boolean).join(', '), strictCity: false })
         }
         queryVariants.push({ q: [nv, city, state, targetCountry].filter(Boolean).join(', '), strictCity: false })
-        if (/^[1-8]\d{5}$/.test(candPin)) {
-          queryVariants.push({ q: `${nv}, ${candPin}, India`, strictCity: false })
+        if (/^[1-8]\d{5}$/.test(candPin) && city) {
+          queryVariants.push({ q: `${nv}, ${city}, ${candPin}, India`, strictCity: false })
         }
         if (!cityExplicitlyVisible && state) {
           queryVariants.push({ q: [nv, state, targetCountry].filter(Boolean).join(', '), strictCity: false })
@@ -1356,7 +1402,7 @@ async function verifyCandidatesWithGoogleMapsJS(candidates = [], visibleText = [
         }
       }
     }
-    for (const sq of extraQueries.slice(0, 3)) {
+    for (const sq of extraQueries.slice(0, 2)) {
       if (cityFilter) {
         const primaryArea = cityFilter.split(',')[0].trim()
         const sqScoped = sq.toLowerCase().includes(primaryArea.toLowerCase()) ? sq : `${sq}, ${primaryArea}, India`
@@ -1365,50 +1411,62 @@ async function verifyCandidatesWithGoogleMapsJS(candidates = [], visibleText = [
         queryVariants.push({ q: /\bindia\b/i.test(sq) ? sq : `${sq}, India`, strictCity: false })
       }
     }
+    if (queryVariants.length > 0) {
+      candidateQueues.push({ cand, queryVariants })
+    }
+  }
 
-    for (const { q, strictCity } of queryVariants) {
-      if (!q || seen.has(q.toLowerCase())) continue
-      seen.add(q.toLowerCase())
+  const interleavedTasks = []
+  const maxQueueLen = candidateQueues.reduce((acc, item) => Math.max(acc, item.queryVariants.length), 0)
+  for (let qi = 0; qi < maxQueueLen; qi += 1) {
+    for (const entry of candidateQueues) {
+      if (qi < entry.queryVariants.length) {
+        interleavedTasks.push({ cand: entry.cand, ...entry.queryVariants[qi] })
+      }
+    }
+  }
 
-      const placesRes = await queryPlaces(q, areaBoundary || null)
-      const geoRes = placesRes.length > 0 ? placesRes : await queryGeocoder(q, areaBoundary?.gmapsBounds || null)
-      for (const item of geoRes) {
-        if (!isIndianLocationJS(item.latitude, item.longitude, item.country || '', item.formattedAddress || '')) {
-          continue
-        }
-        if (cityFilter && !isCoordInAreaJS(item.latitude, item.longitude, item, areaBoundary, cityFilter)) {
-          continue
-        }
-        if (!cityFilter) {
-          const autoCity = (cityExplicitlyVisible && city) ? city : (item.city || city)
-          const autoAreaQuery = [autoCity, item.state || state, item.country || country].filter(Boolean).join(', ')
-          if (autoCity && autoAreaQuery) {
-            const autoBoundary = await resolveAreaBoundaryJS(autoAreaQuery, gmaps)
-            if (autoBoundary && !isCoordInAreaJS(item.latitude, item.longitude, item, autoBoundary, autoCity)) {
-              continue
-            }
+  for (const { cand, q, strictCity } of interleavedTasks) {
+    if (!q || seen.has(q.toLowerCase())) continue
+    if (liveQueryCount >= maxLiveQueries || strongMatchFound || Date.now() >= deadlineMs) break
+    seen.add(q.toLowerCase())
+    liveQueryCount += 1
+
+    const placesRes = await queryPlaces(q, areaBoundary || null)
+    const geoRes = placesRes.length > 0 ? placesRes : await queryGeocoder(q, areaBoundary?.gmapsBounds || null)
+    for (const item of geoRes) {
+      if (!isIndianLocationJS(item.latitude, item.longitude, item.country || '', item.formattedAddress || '')) {
+        continue
+      }
+      if (cityFilter && !isCoordInAreaJS(item.latitude, item.longitude, item, areaBoundary, cityFilter)) {
+        continue
+      }
+      const isStateFilter = Boolean(
+        areaBoundary?.state &&
+        getAreaVariantsJS(cityFilter).includes(normText(areaBoundary.state))
+      )
+      const evalCand = strictCity && cityFilter
+        ? {
+            ...cand,
+            city: isStateFilter ? (cand?.city || '') : cityFilter.split(',')[0].trim(),
+            state: areaBoundary?.state || cand?.state || '',
+            country: areaBoundary?.country || cand?.country || ''
           }
-        }
-        const evalCand = strictCity && cityFilter
-          ? {
-              ...cand,
-              city: cityFilter.split(',')[0].trim(),
-              state: areaBoundary?.state || cand?.state || '',
-              country: areaBoundary?.country || cand?.country || ''
-            }
-          : cand
-        const scored = scoreGoogleCandidateMatch(item, evalCand, visibleText, cityExplicitlyVisible)
-        if (scored) {
-          const rankScore = scored.evidenceScore + (cityFilter ? 25 : 0)
-          const coordKey = `${scored.latitude.toFixed(4)}_${scored.longitude.toFixed(4)}_${normText(scored.placeName)}`
-          if (!seenCoords.has(coordKey)) {
-            seenCoords.add(coordKey)
-            verifiedPool.push({
-              ...scored,
-              inTargetCity: true,
-              outsideCityFilter: false,
-              rankScore
-            })
+        : cand
+      const scored = scoreGoogleCandidateMatch(item, evalCand, visibleText, cityExplicitlyVisible)
+      if (scored) {
+        const rankScore = scored.evidenceScore + (cityFilter ? 25 : 0)
+        const coordKey = `${scored.latitude.toFixed(4)}_${scored.longitude.toFixed(4)}_${normText(scored.placeName)}`
+        if (!seenCoords.has(coordKey)) {
+          seenCoords.add(coordKey)
+          verifiedPool.push({
+            ...scored,
+            inTargetCity: true,
+            outsideCityFilter: false,
+            rankScore
+          })
+          if (scored.evidenceScore >= 76 && (liveQueryCount >= Math.min(3, candidateQueues.length) || verifiedPool.length >= 2)) {
+            strongMatchFound = true
           }
         }
       }
@@ -1583,14 +1641,13 @@ function buildGoogleVerifiedReport(browserVerified, responseData, file, clientEx
  */
 export async function analyzeImageLocation(file, onStageUpdate, options = {}) {
   const cityFilter = String(options?.city || '').trim()
+  const overallDeadline = Date.now() + 54000
   // Stage 1: Uploading Image
   onStageUpdate?.({ stage: 1, label: 'Uploading Image', detail: `Preparing ${file.name} (${(file.size / 1024).toFixed(1)} KB) for backend transmission...` })
-  await new Promise(r => setTimeout(r, 400))
 
   // Stage 2: Extracting Image Information
   onStageUpdate?.({ stage: 2, label: 'Extracting Image Information', detail: 'Parsing header blocks, camera optics and spatial markers...' })
   const clientExif = await extractExifData(file)
-  await new Promise(r => setTimeout(r, 400))
 
   // Stage 3: Transmitting to Flask API
   const primaryUrl = getBackendUrl()
@@ -1619,12 +1676,14 @@ export async function analyzeImageLocation(file, onStageUpdate, options = {}) {
   }
 
   for (const targetUrl of uniqueUrls) {
+    const remainingMs = overallDeadline - Date.now()
+    if (remainingMs <= 3000) break
     const controller = new AbortController()
     const onExtAbort = () => controller.abort()
     if (extSignal) {
       extSignal.addEventListener('abort', onExtAbort, { once: true })
     }
-    const timeoutId = setTimeout(() => controller.abort(), 90000)
+    const timeoutId = setTimeout(() => controller.abort(), Math.min(42000, remainingMs))
     try {
       response = await fetch(targetUrl, {
         method: 'POST',
@@ -1667,12 +1726,13 @@ export async function analyzeImageLocation(file, onStageUpdate, options = {}) {
           Array.isArray(responseData.candidates) &&
           responseData.candidates.length > 0
 
-        if (canCrossCheckGoogle) {
+        if (canCrossCheckGoogle && (overallDeadline - Date.now()) >= 1500) {
           const browserCheck = await verifyCandidatesWithGoogleMapsJS(
             responseData.candidates,
             responseData.visible_text || [],
             Boolean(responseData.city_explicitly_visible),
-            responseData.city_filter || cityFilter
+            responseData.city_filter || cityFilter,
+            Math.min(overallDeadline, Date.now() + 10000)
           )
           const browserVerified = browserCheck?.verifiedMatch || null
           if (browserVerified) {
@@ -1741,64 +1801,70 @@ export async function analyzeImageLocation(file, onStageUpdate, options = {}) {
       if (
         responseData.verification_status === 'AI_ESTIMATE_OSM_MATCH' &&
         Array.isArray(responseData.candidates) &&
-        responseData.candidates.length > 0
+        responseData.candidates.length > 0 &&
+        (overallDeadline - Date.now()) >= 1500
       ) {
         const browserCheck = await verifyCandidatesWithGoogleMapsJS(
           responseData.candidates,
           responseData.visible_text || [],
           Boolean(responseData.city_explicitly_visible),
-          responseData.city_filter || cityFilter
+          responseData.city_filter || cityFilter,
+          Math.min(overallDeadline, Date.now() + 10000)
         )
         const googleUpgrade = browserCheck?.verifiedMatch || null
-        if (googleUpgrade && googleUpgrade.evidenceScore >= 65) {
+        if (googleUpgrade && googleUpgrade.evidenceScore >= 60) {
           onStageUpdate?.({ stage: 5, label: 'Resolving Real-World Coordinates', detail: `Confirmed via ${googleUpgrade.provider}...` })
           return buildGoogleVerifiedReport(googleUpgrade, { ...responseData, city_filter: responseData.city_filter || cityFilter }, file, clientExif)
         }
-        // If Google Places / Geocoder JS executed cleanly without denial and rejected all candidates,
-        // do not let an unverified OSM fallback produce a misleading location.
+        // Preserve valid backend OSM landmark matches (already verified within India & any active area),
+        // adding a note only when browser Google JS check could not re-confirm.
         if (browserCheck?.googleCheckedWithoutDenial && !googleUpgrade) {
-          return {
-            success: false,
-            status: 'uncertain',
-            error: (responseData.city_filter || cityFilter) ? 'NO_CITY_MATCH' : 'INSUFFICIENT_VERIFICATION',
-            isNoMatch: true,
-            message: 'No reliable match found within the selected area.',
-            requires_key: false,
-            locationName: '',
-            landmark: '',
-            city: '',
-            state: '',
-            country: '',
-            coordinates: null,
-            cityFilter: responseData.city_filter || cityFilter,
-            cityCandidates: [],
-            confidenceScore: null,
-            verified: false,
-            isEstimate: true,
-            matchPrecision: 'unverified',
-            placeValidated: false,
-            placeVerifiedByGoogle: false,
-            verificationStatus: 'AI_UNCERTAIN',
-            resultReason: '',
-            aiVisualClues: [],
-            verificationFacts: [],
-            visibleText: [],
-            verificationNotes: [
-              'Google Maps Places/Geocoding JS verified zero matching candidates in the target area; OpenStreetMap fallback suppressed.'
-            ],
-            sourceType: responseData.source_type || 'AI_ESTIMATE',
-            exifStatus: responseData.exif_status || null,
-            exifMessage: responseData.exif_message || null,
-            visualClues: [],
-            alternativeMatches: [],
-            httpStatus: 422,
-            extractedMetadata: {
-              fileName: file.name,
-              fileSize: `${(file.size / 1024).toFixed(1)} KB`,
-              fileType: file.type,
-              camera: clientExif?.camera || 'Not recorded'
+          const activeFilter = responseData.city_filter || cityFilter
+          if (activeFilter && !cityMatchesJS(activeFilter, { city: responseData.city || '', state: responseData.state || '', formattedAddress: responseData.address || '' })) {
+            return {
+              success: false,
+              status: 'uncertain',
+              error: 'NO_CITY_MATCH',
+              isNoMatch: true,
+              message: 'No reliable match found within the selected area.',
+              requires_key: false,
+              locationName: '',
+              landmark: '',
+              city: '',
+              state: '',
+              country: '',
+              coordinates: null,
+              cityFilter: activeFilter,
+              cityCandidates: [],
+              confidenceScore: null,
+              verified: false,
+              isEstimate: true,
+              matchPrecision: 'unverified',
+              placeValidated: false,
+              placeVerifiedByGoogle: false,
+              verificationStatus: 'AI_UNCERTAIN',
+              resultReason: '',
+              aiVisualClues: [],
+              verificationFacts: [],
+              visibleText: [],
+              verificationNotes: [
+                'Google Maps Places/Geocoding JS verified zero matching candidates in the target area.'
+              ],
+              sourceType: responseData.source_type || 'AI_ESTIMATE',
+              exifStatus: responseData.exif_status || null,
+              exifMessage: responseData.exif_message || null,
+              visualClues: [],
+              alternativeMatches: [],
+              httpStatus: 422,
+              extractedMetadata: {
+                fileName: file.name,
+                fileSize: `${(file.size / 1024).toFixed(1)} KB`,
+                fileType: file.type,
+                camera: clientExif?.camera || 'Not recorded'
+              }
             }
           }
+          browserGoogleNotes.push('Retained verified OpenStreetMap coordinate match after browser Google Places returned no additional match.')
         }
         if (browserCheck?.googleDenied && browserCheck?.lastError) {
           browserGoogleNotes.push(`Browser Google JS verification denied: ${browserCheck.lastError}`)
@@ -1807,7 +1873,6 @@ export async function analyzeImageLocation(file, onStageUpdate, options = {}) {
 
       // Success response from Flask
       onStageUpdate?.({ stage: 5, label: 'Resolving Real-World Coordinates', detail: 'Verification complete. Mapping geographical datum...' })
-      await new Promise(r => setTimeout(r, 300))
 
       // Guard against non-Indian responses even if returned by upstream cache/lookup
       const respIndiaOk = isIndianLocationJS(
@@ -1900,7 +1965,7 @@ export async function analyzeImageLocation(file, onStageUpdate, options = {}) {
         placeValidated: Boolean(resolvedVerified || resolvedGoogleVerified),
         placeVerifiedByGoogle: resolvedGoogleVerified,
         validationProvider: responseData.validation_provider || '',
-        googlePlaceDetails: responseData.google_place_details || null,
+        googlePlaceDetails: normalizeGooglePlaceDetails(responseData.google_place_details),
         confidenceScore: (() => {
           const rawScore = responseData.confidence !== undefined && responseData.confidence !== null
             ? Math.round(Number(responseData.confidence) * 10) / 10
@@ -1917,7 +1982,10 @@ export async function analyzeImageLocation(file, onStageUpdate, options = {}) {
         aiVisualClues: responseData.ai_visual_clues || responseData.visual_evidence || responseData.visual_clues || [],
         verificationFacts: responseData.verification_facts || [],
         cityFilter: responseData.city_filter || cityFilter,
-        cityCandidates: responseData.city_candidates || [],
+        cityCandidates: (responseData.city_candidates || []).map((c) => ({
+          ...c,
+          googlePlaceDetails: normalizeGooglePlaceDetails(c?.googlePlaceDetails || c?.google_place_details)
+        })),
         visibleText: responseData.visible_text || [],
         verificationNotes: [...(responseData.verification_notes || []), ...browserGoogleNotes],
         detectionMethod: responseData.method || (resolvedVerified ? 'Direct Hardware Sensor GPS Extraction' : 'Gemini Vision AI + Validation'),
@@ -2345,7 +2413,7 @@ export async function validateCandidatePlace(candidate, cityFilter = '') {
         placeValidated: Boolean(isGoogleProv),
         placeVerifiedByGoogle: isGoogleProv,
         validationProvider: data.validation_provider || '',
-        googlePlaceDetails: data.google_place_details || null,
+        googlePlaceDetails: normalizeGooglePlaceDetails(data.google_place_details),
         confidenceScore: data.confidence ? Math.min(Math.round(Number(data.confidence) * 10) / 10, isGoogleProv ? 90 : 76) : null,
         verified: false,
         isEstimate: true,
@@ -2366,110 +2434,5 @@ export async function validateCandidatePlace(candidate, cityFilter = '') {
   return {
     success: false,
     message: 'Could not reach backend to validate candidate location.'
-  }
-}
-
-/**
- * Fetch rich Google Places (New) location contents for an Indian city/area or coordinate
- * (overview, landmarks, markets, transit/civic spots, and nearby places).
- */
-export async function fetchGoogleLocationContents({
-  areaQuery = '',
-  searchQuery = '',
-  latitude = null,
-  longitude = null,
-  category = 'all'
-} = {}) {
-  const apiKey = getBrowserPlacesApiKey()
-  if (!apiKey) {
-    return {
-      success: false,
-      areaOverview: null,
-      places: [],
-      error: 'Google Places API key is not configured for browser requests.'
-    }
-  }
-
-  const cleanArea = String(areaQuery || '').trim()
-  const cleanSearch = String(searchQuery || '').trim()
-  const lat = latitude !== null && latitude !== undefined ? Number(latitude) : NaN
-  const lng = longitude !== null && longitude !== undefined ? Number(longitude) : NaN
-  const hasCoords = Number.isFinite(lat) && Number.isFinite(lng) && isWithinIndiaBoundsJS(lat, lng)
-
-  const boundsBias = hasCoords
-    ? { south: lat - 0.12, north: lat + 0.12, west: lng - 0.12, east: lng + 0.12 }
-    : null
-
-  let areaOverview = null
-  if (cleanArea) {
-    const areaQ = /\bindia\b/i.test(cleanArea) ? cleanArea : `${cleanArea}, India`
-    const ovRes = await searchGooglePlacesNewRest(areaQ, { maxResultCount: 1, timeoutMs: 5000 })
-    const ovItem = (ovRes.items || []).find((p) =>
-      isIndianLocationJS(p.latitude, p.longitude, p.country, p.formattedAddress)
-    )
-    if (ovItem) {
-      areaOverview = ovItem
-    }
-  }
-
-  const categoryQueries = {
-    all: cleanArea ? `popular landmarks temples markets and places in ${cleanArea}, India` : '',
-    landmarks: cleanArea ? `temples historical landmarks monuments and tourist attractions in ${cleanArea}, India` : '',
-    markets: cleanArea ? `supermarkets shopping malls markets and restaurants in ${cleanArea}, India` : '',
-    civic: cleanArea ? `railway station bus stand colleges hospitals and offices in ${cleanArea}, India` : ''
-  }
-
-  let textPlaces = []
-  let queryError = ''
-  if (cleanSearch) {
-    const scopedQ = cleanArea && !cleanSearch.toLowerCase().includes(cleanArea.split(',')[0].trim().toLowerCase())
-      ? `${cleanSearch}, ${cleanArea}, India`
-      : (/\bindia\b/i.test(cleanSearch) ? cleanSearch : `${cleanSearch}, India`)
-    const res = await searchGooglePlacesNewRest(scopedQ, {
-      maxResultCount: 10,
-      locationBiasBounds: boundsBias,
-      timeoutMs: 6500
-    })
-    textPlaces = res.items || []
-    queryError = res.error || ''
-  } else if (category !== 'nearby' && categoryQueries[category]) {
-    const res = await searchGooglePlacesNewRest(categoryQueries[category], {
-      maxResultCount: 10,
-      locationBiasBounds: boundsBias,
-      timeoutMs: 6500
-    })
-    textPlaces = res.items || []
-    queryError = res.error || ''
-  }
-
-  let nearbyPlaces = []
-  if (hasCoords && (category === 'nearby' || category === 'all' || !cleanArea)) {
-    const nearRes = await searchNearbyGooglePlacesNewRest(lat, lng, {
-      radiusMeters: 4000,
-      maxResultCount: 10,
-      timeoutMs: 6500
-    })
-    nearbyPlaces = nearRes.items || []
-    if (!queryError && nearRes.error) queryError = nearRes.error
-  }
-
-  const merged = []
-  const seenIds = new Set()
-  for (const item of [...textPlaces, ...nearbyPlaces]) {
-    if (!item || !isIndianLocationJS(item.latitude, item.longitude, item.country, item.formattedAddress)) {
-      continue
-    }
-    const idKey = item.googlePlaceDetails?.placeId || `${item.latitude.toFixed(4)}_${item.longitude.toFixed(4)}_${normText(item.placeName)}`
-    if (seenIds.has(idKey)) continue
-    seenIds.add(idKey)
-    merged.push(item)
-  }
-
-  return {
-    success: merged.length > 0 || Boolean(areaOverview),
-    areaOverview,
-    places: merged.slice(0, 12),
-    provider: 'Google Places (New) API',
-    error: queryError
   }
 }

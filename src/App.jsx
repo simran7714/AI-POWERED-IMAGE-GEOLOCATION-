@@ -77,9 +77,9 @@ export default function App() {
   const handleAnalysisComplete = (result) => {
     setActiveLocation(result)
     clearAutoAdvanceTimer()
-    // Wait 5 seconds so user can review/click options; automatically advance to Map Explorer if idle
+    // Wait 3 seconds so user can click manually; automatically advance to Map Explorer if idle
     if (result && result.success && result.coordinates) {
-      let remaining = 5
+      let remaining = 3
       setAutoAdvanceSeconds(remaining)
       autoAdvanceIntervalRef.current = setInterval(() => {
         remaining -= 1
@@ -87,7 +87,7 @@ export default function App() {
           clearAutoAdvanceTimer()
           const mapEl = document.getElementById('map-explorer')
           if (mapEl) {
-            mapEl.scrollIntoView({ behavior: 'smooth' })
+            mapEl.scrollIntoView({ behavior: 'smooth', block: 'start' })
           }
         } else {
           setAutoAdvanceSeconds(remaining)
@@ -137,10 +137,6 @@ export default function App() {
         <MapExplorer
           locationData={activeLocation}
           darkMode={darkMode}
-          onSelectPlace={(placeReport) => {
-            clearAutoAdvanceTimer()
-            setActiveLocation(placeReport)
-          }}
         />
       </main>
 

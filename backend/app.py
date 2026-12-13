@@ -14,12 +14,69 @@ import re
 import math
 import json
 import base64
+import socket
+import threading
 import urllib.request
 import urllib.parse
 import urllib.error
 from datetime import datetime, timezone
 from flask import Flask, request, jsonify, make_response
 from flask_cors import CORS
+
+# Prefer IPv4 first on Windows networks where broken IPv6 routes cause 10-15s TLS timeouts
+_ORIG_GETADDRINFO = socket.getaddrinfo
+def _prefer_ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    if family in (0, socket.AF_UNSPEC):
+        try:
+            res = _ORIG_GETADDRINFO(host, port, socket.AF_INET, type, proto, flags)
+            if res:
+                return res
+        except socket.gaierror:
+            pass
+    return _ORIG_GETADDRINFO(host, port, family, type, proto, flags)
+socket.getaddrinfo = _prefer_ipv4_getaddrinfo
+
+try:
+    import requests as _requests
+except ImportError:
+    _requests = None
+
+_THREAD_LOCAL_HTTP = threading.local()
+
+def _get_http_session():
+    if _requests is None:
+        return None
+    sess = getattr(_THREAD_LOCAL_HTTP, "session", None)
+    if sess is None:
+        sess = _requests.Session()
+        _THREAD_LOCAL_HTTP.session = sess
+    return sess
+
+def _reset_http_session():
+    if _requests is None:
+        return
+    old_sess = getattr(_THREAD_LOCAL_HTTP, "session", None)
+    if old_sess is not None:
+        try:
+            old_sess.close()
+        except Exception:
+            pass
+    _THREAD_LOCAL_HTTP.session = None
+
+def _http_get_text(url, headers=None, timeout=4.0):
+    """Fetch URL body via pooled keep-alive requests session with urllib fallback."""
+    hdrs = dict(headers or {})
+    http_sess = _get_http_session()
+    if http_sess is not None:
+        try:
+            resp = http_sess.get(url, headers=hdrs, timeout=timeout)
+            return resp.status_code, resp.text
+        except Exception:
+            _reset_http_session()
+            raise
+    req = urllib.request.Request(url, headers=hdrs)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.status, resp.read().decode('utf-8')
 
 # Pillow for image processing and EXIF parsing
 try:
@@ -864,8 +921,37 @@ def _compact_text(text):
 def _distinctive_tokens(text):
     return [t for t in _normalize_text(text).split() if t and t not in GENERIC_PLACE_WORDS]
 
+def _normalize_indian_stem(token):
+    """Normalize common Indian English transliteration differences (e.g. Siddheshwara/Siddeshwar)."""
+    t = str(token or '').lower().strip()
+    if len(t) <= 4:
+        return t
+    for a, b in (
+        ('sh', 's'), ('ee', 'i'), ('oo', 'u'), ('aa', 'a'),
+        ('th', 't'), ('dh', 'd'), ('bh', 'b'), ('ph', 'f'),
+        ('kh', 'k'), ('gh', 'g')
+    ):
+        t = t.replace(a, b)
+    if len(t) >= 6:
+        t = re.sub(r'([a-z])\1+', r'\1', t)
+    if len(t) >= 7 and t.endswith('am'):
+        t = t[:-2]
+    elif len(t) >= 6 and t.endswith('a'):
+        t = t[:-1]
+    return t
+
+def _tokens_match_indian(cand_token, primary_tokens):
+    if cand_token in primary_tokens:
+        return True
+    stem = _normalize_indian_stem(cand_token)
+    if len(stem) >= 5:
+        for pt in primary_tokens:
+            if _normalize_indian_stem(pt) == stem:
+                return True
+    return False
+
 def _generate_place_name_variants(name):
-    """Generate clean punctuation/spelling alternates for Indian shops, maths, and saints."""
+    """Generate clean punctuation/spelling alternates for Indian shops, temples, maths, and saints."""
     base = str(name or '').strip()
     if not base:
         return []
@@ -892,6 +978,15 @@ def _generate_place_name_variants(name):
         variants.append(re.sub(r'\bshri\b', 'Sri', base, flags=re.IGNORECASE))
     elif re.search(r'\bsri\b', base, flags=re.IGNORECASE):
         variants.append(re.sub(r'\bsri\b', 'Shri', base, flags=re.IGNORECASE))
+    stripped_honorific = re.sub(r'^(?:shri|sri|shree|ancient|historical)\s+', '', base, flags=re.IGNORECASE).strip()
+    if stripped_honorific and len(stripped_honorific.split()) >= 2:
+        variants.append(stripped_honorific)
+    if re.search(r'eshwara\b', base, flags=re.IGNORECASE):
+        variants.append(re.sub(r'eshwara\b', 'eshwar', base, flags=re.IGNORECASE))
+        if stripped_honorific:
+            variants.append(re.sub(r'eshwara\b', 'eshwar', stripped_honorific, flags=re.IGNORECASE))
+    elif re.search(r'eshwar\b', base, flags=re.IGNORECASE):
+        variants.append(re.sub(r'eshwar\b', 'eshwara', base, flags=re.IGNORECASE))
     deduped = []
     seen = set()
     for v in variants:
@@ -899,7 +994,7 @@ def _generate_place_name_variants(name):
         if k and k not in seen:
             seen.add(k)
             deduped.append(v)
-    return deduped[:4]
+    return deduped[:6]
 
 import time as _time
 _GOOGLE_PROVIDER_BLOCKED_UNTIL = {"places": 0.0, "places_fallback": 0.0, "geocoding": 0.0}
@@ -914,18 +1009,11 @@ def _is_configured_key(val, min_len=12):
     placeholders = ('your_', 'replace_', 'placeholder', 'changeme', 'example', '<your', 'xxxx')
     return not any(p in low for p in placeholders)
 
-def _validate_with_google_places_list(query_text, max_results=5, location_bounds=None):
-    """
-    Validate candidate places within India using Google Places API (New) text search.
-    Uses GOOGLE_PLACES_API_KEY first, and cleanly falls back to GOOGLE_ROUTES_API_KEY
-    for Places (New) only when the primary key fails authorization (401/403).
-    """
-    if not query_text:
-        return []
+def _get_google_places_candidate_keys():
+    """Return non-blocked Google Places API (New) keys in priority order."""
     now_ts = _time.time()
     places_key = get_google_places_api_key()
     routes_key = get_google_routes_api_key()
-
     candidate_keys = []
     if _is_configured_key(places_key, min_len=20) and now_ts >= _GOOGLE_PROVIDER_BLOCKED_UNTIL.get("places", 0.0):
         candidate_keys.append(("places", places_key, False))
@@ -935,102 +1023,120 @@ def _validate_with_google_places_list(query_text, max_results=5, location_bounds
         and now_ts >= _GOOGLE_PROVIDER_BLOCKED_UNTIL.get("places_fallback", 0.0)
     ):
         candidate_keys.append(("places_fallback", routes_key, True))
+    return candidate_keys
 
+_PLACES_NEW_FIELD_MASK = (
+    "places.id,places.displayName,places.formattedAddress,places.shortFormattedAddress,"
+    "places.location,places.addressComponents,places.types,places.primaryTypeDisplayName,"
+    "places.editorialSummary,places.rating,places.userRatingCount,places.googleMapsUri,"
+    "places.websiteUri,places.nationalPhoneNumber,places.regularOpeningHours.weekdayDescriptions,"
+    "places.businessStatus,places.viewport"
+)
+
+def _call_google_places_new(endpoint_url, body_payload, timeout_sec=4):
+    """Execute a Google Places API (New) POST request across non-blocked keys and parse Indian results."""
+    candidate_keys = _get_google_places_candidate_keys()
     if not candidate_keys:
         return []
 
-    body_payload = {"textQuery": query_text, "maxResultCount": max_results, "regionCode": "IN"}
-    if isinstance(location_bounds, dict):
-        s = location_bounds.get("south")
-        w = location_bounds.get("west")
-        n = location_bounds.get("north")
-        e = location_bounds.get("east")
-        if all(v is not None for v in (s, w, n, e)) and s < n and w < e and (n - s) <= 8.0 and (e - w) <= 8.0:
-            body_payload["locationRestriction"] = {
-                "rectangle": {
-                    "low": {"latitude": float(s), "longitude": float(w)},
-                    "high": {"latitude": float(n), "longitude": float(e)}
-                }
-            }
+    headers = {
+        "Content-Type": "application/json",
+        "X-Goog-FieldMask": _PLACES_NEW_FIELD_MASK
+    }
     encoded_body = json.dumps(body_payload).encode('utf-8')
-
     for slot_name, active_key, is_fallback in candidate_keys:
         try:
-            req = urllib.request.Request(
-                "https://places.googleapis.com/v1/places:searchText",
-                data=encoded_body,
-                headers={
-                    "Content-Type": "application/json",
-                    "X-Goog-Api-Key": active_key,
-                    "X-Goog-FieldMask": (
-                        "places.id,places.displayName,places.formattedAddress,places.shortFormattedAddress,"
-                        "places.location,places.addressComponents,places.types,places.primaryTypeDisplayName,"
-                        "places.editorialSummary,places.rating,places.userRatingCount,places.googleMapsUri,"
-                        "places.websiteUri,places.nationalPhoneNumber,places.regularOpeningHours.weekdayDescriptions,"
-                        "places.businessStatus"
-                    )
-                },
-                method="POST"
-            )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                if resp.status == 200:
-                    _GOOGLE_PROVIDER_LAST_ERROR["places"] = (
-                        "active via GOOGLE_ROUTES_API_KEY fallback (primary GOOGLE_PLACES_API_KEY returned HTTP 403)"
-                        if is_fallback
-                        else ""
-                    )
-                    data = json.loads(resp.read().decode('utf-8'))
-                    out = []
-                    for p in (data.get("places") or []):
-                        loc = p.get("location") or {}
-                        lat = loc.get("latitude")
-                        lon = loc.get("longitude")
-                        if lat is None or lon is None:
-                            continue
-                        city, state, country = _parse_google_address_components(p.get("addressComponents"))
-                        fmt_addr = p.get("formattedAddress", "")
-                        if not is_indian_location(lat, lon, country, fmt_addr):
-                            continue
-                        display_name = (p.get("displayName") or {}).get("text", "")
-                        primary_type_label = (p.get("primaryTypeDisplayName") or {}).get("text", "")
-                        editorial_summary = (p.get("editorialSummary") or {}).get("text", "")
-                        opening_hours = (p.get("regularOpeningHours") or {}).get("weekdayDescriptions") or []
-                        google_place_details = {
-                            "place_id": p.get("id") or "",
-                            "display_name": display_name,
-                            "category": primary_type_label,
-                            "editorial_summary": editorial_summary,
-                            "short_address": p.get("shortFormattedAddress") or "",
-                            "formatted_address": fmt_addr,
-                            "rating": p.get("rating"),
-                            "user_rating_count": p.get("userRatingCount"),
-                            "google_maps_uri": p.get("googleMapsUri") or "",
-                            "website_uri": p.get("websiteUri") or "",
-                            "phone": p.get("nationalPhoneNumber") or "",
-                            "business_status": p.get("businessStatus") or "",
-                            "opening_hours": opening_hours,
-                            "types": p.get("types") or []
-                        }
-                        out.append({
-                            "validated": True,
-                            "latitude": round(float(lat), 6),
-                            "longitude": round(float(lon), 6),
-                            "place_name": display_name,
-                            "formatted_address": fmt_addr,
-                            "city": city,
-                            "state": state,
-                            "country": country or "India",
-                            "types": p.get("types") or [],
-                            "bounds": None,
-                            "google_place_details": google_place_details,
-                            "provider": "Google Places API"
-                        })
-                    return out
+            req_headers = dict(headers, **{"X-Goog-Api-Key": active_key})
+            http_sess = _get_http_session()
+            if http_sess is not None:
+                resp = http_sess.post(endpoint_url, data=encoded_body, headers=req_headers, timeout=timeout_sec)
+                status_code = resp.status_code
+                raw_text = resp.text
+                if status_code >= 400:
+                    raise urllib.error.HTTPError(endpoint_url, status_code, raw_text, resp.headers, io.BytesIO(raw_text.encode('utf-8')))
+            else:
+                req = urllib.request.Request(endpoint_url, data=encoded_body, headers=req_headers, method="POST")
+                with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                    status_code = resp.status
+                    raw_text = resp.read().decode('utf-8')
+
+            if status_code == 200:
+                _GOOGLE_PROVIDER_LAST_ERROR["places"] = (
+                    "active via GOOGLE_ROUTES_API_KEY fallback (primary GOOGLE_PLACES_API_KEY returned HTTP 403)"
+                    if is_fallback
+                    else ""
+                )
+                data = json.loads(raw_text)
+                out = []
+                for p in (data.get("places") or []):
+                    loc = p.get("location") or {}
+                    lat = loc.get("latitude")
+                    lon = loc.get("longitude")
+                    if lat is None or lon is None:
+                        continue
+                    city, state, country = _parse_google_address_components(p.get("addressComponents"))
+                    fmt_addr = p.get("formattedAddress", "")
+                    if not is_indian_location(lat, lon, country, fmt_addr):
+                        continue
+                    display_name = (p.get("displayName") or {}).get("text", "")
+                    primary_type_label = (p.get("primaryTypeDisplayName") or {}).get("text", "")
+                    editorial_summary = (p.get("editorialSummary") or {}).get("text", "")
+                    opening_hours = (p.get("regularOpeningHours") or {}).get("weekdayDescriptions") or []
+                    google_place_details = {
+                        "place_id": p.get("id") or "",
+                        "display_name": display_name,
+                        "category": primary_type_label,
+                        "editorial_summary": editorial_summary,
+                        "short_address": p.get("shortFormattedAddress") or "",
+                        "formatted_address": fmt_addr,
+                        "rating": p.get("rating"),
+                        "user_rating_count": p.get("userRatingCount"),
+                        "google_maps_uri": p.get("googleMapsUri") or "",
+                        "website_uri": p.get("websiteUri") or "",
+                        "phone": p.get("nationalPhoneNumber") or "",
+                        "business_status": p.get("businessStatus") or "",
+                        "opening_hours": opening_hours,
+                        "types": p.get("types") or []
+                    }
+                    vp = p.get("viewport") or {}
+                    vp_low = vp.get("low") or {}
+                    vp_high = vp.get("high") or {}
+                    vp_bounds = None
+                    if (
+                        vp_low.get("latitude") is not None
+                        and vp_low.get("longitude") is not None
+                        and vp_high.get("latitude") is not None
+                        and vp_high.get("longitude") is not None
+                    ):
+                        try:
+                            vp_bounds = {
+                                "south": float(vp_low["latitude"]),
+                                "west": float(vp_low["longitude"]),
+                                "north": float(vp_high["latitude"]),
+                                "east": float(vp_high["longitude"])
+                            }
+                        except (TypeError, ValueError):
+                            vp_bounds = None
+                    out.append({
+                        "validated": True,
+                        "latitude": round(float(lat), 6),
+                        "longitude": round(float(lon), 6),
+                        "place_name": display_name,
+                        "formatted_address": fmt_addr,
+                        "city": city,
+                        "state": state,
+                        "country": country or "India",
+                        "types": p.get("types") or [],
+                        "bounds": vp_bounds,
+                        "google_place_details": google_place_details,
+                        "provider": "Google Places API"
+                    })
+                return out
         except urllib.error.HTTPError as he:
             err_body = he.read().decode('utf-8', errors='ignore')
             sys.stderr.write(f"Google Places API validation notice ({he.code}, {slot_name}): {err_body[:180]}\n")
             if he.code in (401, 403):
-                _GOOGLE_PROVIDER_BLOCKED_UNTIL[slot_name] = _time.time() + 300
+                _GOOGLE_PROVIDER_BLOCKED_UNTIL[slot_name] = _time.time() + 3600
                 if not is_fallback:
                     _GOOGLE_PROVIDER_LAST_ERROR["places"] = (
                         f"HTTP {he.code} PERMISSION_DENIED: Remove HTTP referrer restriction on server GOOGLE_PLACES_API_KEY in Google Cloud Console and enable Places API (New)."
@@ -1046,6 +1152,56 @@ def _validate_with_google_places_list(query_text, max_results=5, location_bounds
         except Exception as e:
             sys.stderr.write(f"Google Places validation error ({slot_name}): {e}\n")
     return []
+
+def _validate_with_google_places_list(query_text, max_results=5, location_bounds=None):
+    """
+    Validate candidate places within India using Google Places API (New) text search.
+    Uses GOOGLE_PLACES_API_KEY first, and cleanly falls back to GOOGLE_ROUTES_API_KEY
+    for Places (New) only when the primary key fails authorization (401/403).
+    """
+    if not query_text:
+        return []
+    body_payload = {"textQuery": query_text, "maxResultCount": max_results, "regionCode": "IN"}
+    if isinstance(location_bounds, dict):
+        s = location_bounds.get("south")
+        w = location_bounds.get("west")
+        n = location_bounds.get("north")
+        e = location_bounds.get("east")
+        if all(v is not None for v in (s, w, n, e)) and s < n and w < e:
+            lat_span = n - s
+            lon_span = e - w
+            rect_obj = {
+                "rectangle": {
+                    "low": {"latitude": float(s), "longitude": float(w)},
+                    "high": {"latitude": float(n), "longitude": float(e)}
+                }
+            }
+            if lat_span <= 7.5 and lon_span <= 7.5:
+                body_payload["locationRestriction"] = rect_obj
+            elif lat_span <= 15.0 and lon_span <= 15.0:
+                body_payload["locationBias"] = rect_obj
+    return _call_google_places_new("https://places.googleapis.com/v1/places:searchText", body_payload, timeout_sec=4)
+
+def _search_nearby_google_places(lat, lon, max_results=10, radius_meters=4000):
+    """Fetch nearby places inside India using Google Places API (New) searchNearby."""
+    try:
+        lat_f = float(lat)
+        lon_f = float(lon)
+    except (TypeError, ValueError):
+        return []
+    if not is_within_india_bounds(lat_f, lon_f):
+        return []
+    body_payload = {
+        "maxResultCount": min(max(int(max_results), 1), 20),
+        "regionCode": "IN",
+        "locationRestriction": {
+            "circle": {
+                "center": {"latitude": lat_f, "longitude": lon_f},
+                "radius": float(radius_meters)
+            }
+        }
+    }
+    return _call_google_places_new("https://places.googleapis.com/v1/places:searchNearby", body_payload, timeout_sec=4)
 
 def validate_with_google_places(query_text):
     """Validate a single candidate place using Google Places API (New) text search."""
@@ -1068,10 +1224,10 @@ def _forward_geocode_google_list(query_text, max_results=5, location_bounds=None
             if all(v is not None for v in (s, w, n, e)):
                 bounds_param = f"&bounds={urllib.parse.quote(f'{s},{w}|{n},{e}')}"
         url = f"https://maps.googleapis.com/maps/api/geocode/json?address={encoded_q}&region=in&components=country%3AIN{bounds_param}&key={maps_key}"
-        req = urllib.request.Request(url, headers={'User-Agent': 'GeoVision-AI-Backend/3.1'})
-        with urllib.request.urlopen(req, timeout=4) as resp:
-            if resp.status == 200:
-                data = json.loads(resp.read().decode('utf-8'))
+        resp_status, raw_body = _http_get_text(url, headers={'User-Agent': 'GeoVision-AI-Backend/3.1'}, timeout=3.5)
+        if resp_status == 200:
+            if True:
+                data = json.loads(raw_body)
                 status = data.get('status')
                 if status == 'OK' and data.get('results'):
                     _GOOGLE_PROVIDER_LAST_ERROR["geocoding"] = ""
@@ -1118,7 +1274,7 @@ def _forward_geocode_google_list(query_text, max_results=5, location_bounds=None
                     err_txt = str(data.get('error_message', '') or '')[:180]
                     sys.stderr.write(f"Google Geocoding notice ({status}): {err_txt}\n")
                     if status == 'REQUEST_DENIED':
-                        _GOOGLE_PROVIDER_BLOCKED_UNTIL["geocoding"] = _time.time() + 300
+                        _GOOGLE_PROVIDER_BLOCKED_UNTIL["geocoding"] = _time.time() + 3600
                         _GOOGLE_PROVIDER_LAST_ERROR["geocoding"] = f"REQUEST_DENIED: {err_txt or 'Remove HTTP referrer restriction on server GOOGLE_MAPS_API_KEY in Google Cloud Console.'}"
     except Exception as e:
         sys.stderr.write(f"Google forward geocode error: {e}\n")
@@ -1129,11 +1285,16 @@ def forward_geocode_google(query_text):
     matches = _forward_geocode_google_list(query_text, max_results=1)
     return matches[0] if matches else None
 
+_NOMINATIM_LOCK = threading.Lock()
+_NOMINATIM_LAST_TS = [0.0]
+_NOMINATIM_COOLDOWN_UNTIL = [0.0]
+_NOMINATIM_CACHE = {}
+
 def _forward_geocode_nominatim_list(query_text, max_results=5, location_bounds=None, strict_bounded=False):
-    """Fallback forward geocoding via OpenStreetMap Nominatim strictly within India."""
-    if not query_text:
+    """Fallback forward geocoding via OpenStreetMap Nominatim strictly within India (1 req/sec policy compliant)."""
+    if not query_text or _time.time() < _NOMINATIM_COOLDOWN_UNTIL[0]:
         return []
-    encoded_q = urllib.parse.quote(query_text)
+    b_key = None
     viewbox_param = ""
     if isinstance(location_bounds, dict):
         s = location_bounds.get("south")
@@ -1141,68 +1302,181 @@ def _forward_geocode_nominatim_list(query_text, max_results=5, location_bounds=N
         n = location_bounds.get("north")
         e = location_bounds.get("east")
         if all(v is not None for v in (s, w, n, e)):
+            b_key = (round(float(s), 4), round(float(w), 4), round(float(n), 4), round(float(e), 4))
             viewbox_param = f"&viewbox={w},{n},{e},{s}"
             if strict_bounded:
                 viewbox_param += "&bounded=1"
+    cache_key = (query_text.strip().lower(), b_key, bool(strict_bounded), int(max_results))
+    if cache_key in _NOMINATIM_CACHE:
+        return list(_NOMINATIM_CACHE[cache_key])
+
+    encoded_q = urllib.parse.quote(query_text)
     url = f"https://nominatim.openstreetmap.org/search?q={encoded_q}&countrycodes=in&format=jsonv2&addressdetails=1&limit={max_results}{viewbox_param}"
     headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-        'Accept-Language': 'en',
-        'Referer': 'https://www.openstreetmap.org/'
+        'User-Agent': 'GeoLocateAI-Research/3.3 (+http://localhost:5173)',
+        'Accept-Language': 'en'
     }
-    for attempt in range(2):
-        try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                if resp.status == 200:
-                    results = json.loads(resp.read().decode('utf-8'))
-                    out = []
-                    if isinstance(results, list):
-                        for r0 in results:
-                            lat = r0.get('lat')
-                            lon = r0.get('lon')
-                            if lat is None or lon is None:
-                                continue
-                            addr = r0.get('address') or {}
-                            country = addr.get('country') or ''
-                            display_addr = r0.get('display_name', '')
-                            if not is_indian_location(lat, lon, country, display_addr):
-                                continue
-                            raw_bb = r0.get('boundingbox')
+    try:
+        with _NOMINATIM_LOCK:
+            now_mono = _time.monotonic()
+            wait_s = 1.05 - (now_mono - _NOMINATIM_LAST_TS[0])
+            if wait_s > 0:
+                _time.sleep(wait_s)
+            _NOMINATIM_LAST_TS[0] = _time.monotonic()
+            resp_status, raw_body = _http_get_text(url, headers=headers, timeout=4.5)
+        if resp_status == 200:
+            results = json.loads(raw_body)
+            out = []
+            if isinstance(results, list):
+                for r0 in results:
+                    lat = r0.get('lat')
+                    lon = r0.get('lon')
+                    if lat is None or lon is None:
+                        continue
+                    addr = r0.get('address') or {}
+                    country = addr.get('country') or ''
+                    display_addr = r0.get('display_name', '')
+                    if not is_indian_location(lat, lon, country, display_addr):
+                        continue
+                    raw_bb = r0.get('boundingbox')
+                    bounds = None
+                    if isinstance(raw_bb, (list, tuple)) and len(raw_bb) == 4:
+                        try:
+                            bounds = {
+                                "south": float(raw_bb[0]),
+                                "north": float(raw_bb[1]),
+                                "west": float(raw_bb[2]),
+                                "east": float(raw_bb[3])
+                            }
+                        except (TypeError, ValueError):
                             bounds = None
-                            if isinstance(raw_bb, (list, tuple)) and len(raw_bb) == 4:
-                                try:
-                                    bounds = {
-                                        "south": float(raw_bb[0]),
-                                        "north": float(raw_bb[1]),
-                                        "west": float(raw_bb[2]),
-                                        "east": float(raw_bb[3])
-                                    }
-                                except (TypeError, ValueError):
-                                    bounds = None
-                            city = addr.get('city') or addr.get('town') or addr.get('village') or addr.get('state_district') or ''
-                            state = addr.get('state') or addr.get('region') or ''
-                            r_type = r0.get('type') or r0.get('category') or ''
-                            out.append({
-                                "validated": True,
-                                "latitude": round(float(lat), 6),
-                                "longitude": round(float(lon), 6),
-                                "place_name": r0.get('name') or '',
-                                "formatted_address": display_addr,
-                                "city": city,
-                                "state": state,
-                                "country": country or "India",
-                                "osm_address": addr,
-                                "types": [t for t in [r0.get('category'), r_type] if t],
-                                "bounds": bounds,
-                                "provider": "OpenStreetMap Nominatim"
-                            })
-                    return out
-        except Exception as e:
-            if attempt == 0 and 'timed out' in str(e).lower():
-                continue
-            sys.stderr.write(f"Nominatim forward geocode notice: {e}\n")
-            break
+                    city = addr.get('city') or addr.get('town') or addr.get('village') or addr.get('state_district') or ''
+                    state = addr.get('state') or addr.get('region') or ''
+                    r_type = r0.get('type') or r0.get('category') or ''
+                    out.append({
+                        "validated": True,
+                        "latitude": round(float(lat), 6),
+                        "longitude": round(float(lon), 6),
+                        "place_name": r0.get('name') or '',
+                        "formatted_address": display_addr,
+                        "city": city,
+                        "state": state,
+                        "country": country or "India",
+                        "osm_address": addr,
+                        "types": [t for t in [r0.get('category'), r_type] if t],
+                        "bounds": bounds,
+                        "provider": "OpenStreetMap Nominatim"
+                    })
+            _NOMINATIM_CACHE[cache_key] = list(out)
+            return out
+    except Exception as e:
+        if 'timed out' in str(e).lower():
+            _NOMINATIM_COOLDOWN_UNTIL[0] = _time.time() + 10.0
+        sys.stderr.write(f"Nominatim forward geocode notice: {e}\n")
+    return []
+
+_ARCGIS_TYPE_MAP = {
+    "temple": "hindu_temple",
+    "church": "church",
+    "mosque": "mosque",
+    "synagogue": "synagogue",
+    "gurudwara": "gurudwara",
+    "shrine": "place_of_worship",
+    "school": "school",
+    "college": "university",
+    "university": "university",
+    "shopping center": "shopping_mall",
+    "mall": "shopping_mall",
+    "grocery": "grocery_store",
+    "supermarket": "supermarket",
+    "store": "store",
+    "shop": "store",
+    "hospital": "hospital",
+    "hotel": "lodging",
+    "restaurant": "restaurant",
+    "cafe": "cafe",
+    "monument": "monument",
+    "tourist attraction": "tourist_attraction",
+    "museum": "museum",
+    "park": "park",
+    "historical monument": "historic",
+    "landmark": "tourist_attraction",
+    "train station": "train_station",
+    "bus station": "bus_station",
+    "government office": "local_government_office",
+    "bank": "bank",
+}
+
+def _forward_geocode_arcgis_list(query_text, max_results=5, location_bounds=None):
+    """Fast POI fallback via ArcGIS World Geocoder strictly inside India when Places REST & Nominatim miss."""
+    if not query_text:
+        return []
+    try:
+        params = {
+            "SingleLine": query_text,
+            "countryCode": "IND",
+            "outFields": "PlaceName,Place_addr,City,Subregion,Region,Country,Type,Addr_type",
+            "maxLocations": max_results,
+            "f": "pjson"
+        }
+        if isinstance(location_bounds, dict):
+            s = location_bounds.get("south")
+            w = location_bounds.get("west")
+            n = location_bounds.get("north")
+            e = location_bounds.get("east")
+            if all(v is not None for v in (s, w, n, e)):
+                params["searchExtent"] = f"{w},{s},{e},{n}"
+        url = f"https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?{urllib.parse.urlencode(params)}"
+        resp_status, raw_body = _http_get_text(url, timeout=6.0)
+        if resp_status == 200:
+            data = json.loads(raw_body)
+            out = []
+            for cand in (data.get("candidates") or [])[:max_results]:
+                loc = cand.get("location") or {}
+                lat = loc.get("y")
+                lon = loc.get("x")
+                if lat is None or lon is None:
+                    continue
+                attrs = cand.get("attributes") or {}
+                addr_type = str(attrs.get("Addr_type") or "").strip()
+                raw_type = str(attrs.get("Type") or "").strip().lower()
+                if addr_type in ("Locality", "Postal", "PostalExt", "Country"):
+                    continue
+                place_name = str(attrs.get("PlaceName") or cand.get("address") or "").strip()
+                fmt_addr = str(attrs.get("Place_addr") or cand.get("address") or "").strip()
+                city = str(attrs.get("City") or attrs.get("Subregion") or "").strip()
+                subregion = str(attrs.get("Subregion") or "").strip()
+                if subregion and subregion.lower() not in fmt_addr.lower():
+                    fmt_addr = f"{fmt_addr}, {subregion}" if fmt_addr else subregion
+                state = str(attrs.get("Region") or "").strip()
+                if state and state.lower() not in fmt_addr.lower():
+                    fmt_addr = f"{fmt_addr}, {state}" if fmt_addr else state
+                country_code = str(attrs.get("Country") or "").strip()
+                country = "India" if country_code in ("", "IND", "IN", "India") else country_code
+                if not is_indian_location(lat, lon, country, fmt_addr):
+                    continue
+                mapped_type = _ARCGIS_TYPE_MAP.get(raw_type, raw_type.replace(" ", "_"))
+                types = [t for t in ("point_of_interest", mapped_type) if t]
+                city_norm_arc = city.lower()
+                subreg_norm_arc = subregion.lower()
+                display_city = subregion if (subregion and subreg_norm_arc != city_norm_arc and len(city) > 14) else (city or subregion)
+                out.append({
+                    "validated": True,
+                    "latitude": round(float(lat), 6),
+                    "longitude": round(float(lon), 6),
+                    "place_name": place_name,
+                    "formatted_address": fmt_addr,
+                    "city": display_city or subregion,
+                    "state": state,
+                    "country": country,
+                    "osm_address": {"city": city, "suburb": city if display_city != city else "", "state_district": subregion},
+                    "types": types,
+                    "bounds": None,
+                    "provider": "ArcGIS World Geocoding"
+                })
+            return out
+    except Exception as e:
+        sys.stderr.write(f"ArcGIS forward geocode notice: {e}\n")
     return []
 
 def forward_geocode_nominatim(query_text):
@@ -1248,8 +1522,9 @@ def _score_candidate_match(geocoded, candidate, visible_text=None, city_explicit
 
     # If the city name was literally readable on signage/text in the image, enforce city consistency
     if city_explicitly_visible and cand_city and act_city:
-        nc, ac = _normalize_text(cand_city), _normalize_text(act_city)
-        if nc not in ac and ac not in nc and nc not in _normalize_text(act_addr):
+        cand_city_vars = _city_variants(cand_city) or [_normalize_text(cand_city)]
+        act_hay = _normalize_text(f"{act_city} {act_addr}")
+        if not any(v and v in act_hay for v in cand_city_vars):
             return 0.0, f"City printed in image ('{cand_city}') conflicts with geocoded city ('{act_city}')."
 
     first_seg = act_addr.split(',')[0].strip() if act_addr else ''
@@ -1318,12 +1593,12 @@ def _score_candidate_match(geocoded, candidate, visible_text=None, city_explicit
                     score -= 10.0
             match_reasons.append(f"Primary name match '{act_name or first_seg}'")
         elif distinctive:
-            # Match distinctive tokens specifically against the geocoded place name (not outer street address)
-            matched_primary = [t for t in distinctive if t in primary_tokens]
+            # Match distinctive tokens (transliteration-aware) specifically against the geocoded place name
+            matched_primary = [t for t in distinctive if _tokens_match_indian(t, primary_tokens)]
             ratio = len(matched_primary) / len(distinctive)
             if not matched_primary or (len(distinctive) > 1 and ratio < min_ratio):
                 return 0.0, f"Geocoded place '{act_name or first_seg}' did not sufficiently match landmark name '{cand_name}'."
-            score += 40.0 * ratio
+            score += 42.0 * ratio
             match_reasons.append(f"Place name match ({', '.join(matched_primary)})")
         else:
             if name_norm not in primary_norm:
@@ -1380,9 +1655,15 @@ def _score_candidate_match(geocoded, candidate, visible_text=None, city_explicit
             match_reasons.append(f"{matched_clues} visible clue(s) matched address")
 
     # City/state/country corroboration (never claim "confirmed" for unverified providers)
-    if cand_city and act_city and (_normalize_text(cand_city) in _normalize_text(act_city) or _normalize_text(act_city) in _normalize_text(cand_city)):
+    cand_city_vars = _city_variants(cand_city) if cand_city else []
+    subreg_val = str((geocoded.get('osm_address') or {}).get('state_district') or '').strip()
+    act_city_hay = _normalize_text(f"{act_city} {subreg_val} {act_addr}")
+    if cand_city and any(v and re.search(rf'\b{re.escape(v)}\b', act_city_hay) for v in cand_city_vars):
         score += 14.0
-        match_reasons.append(f"Locality matched ({act_city})")
+        match_reasons.append(f"Locality matched ({act_city or cand_city})")
+    elif cand_city and _normalize_text(cand_city) in {'hubli', 'hubballi'} and re.search(r'\bdharwad\b', act_city_hay):
+        score += 10.0
+        match_reasons.append(f"Hubli-Dharwad urban region matched ({act_city or subreg_val})")
     elif cand_city and act_city:
         score += 4.0
         match_reasons.append(f"Geocoded locality '{act_city}'")
@@ -1405,7 +1686,11 @@ def _score_candidate_match(geocoded, candidate, visible_text=None, city_explicit
 
 CITY_SPELLING_EQUIV = [
     {'gadag', 'gadag betageri', 'gadag-betageri'},
-    {'hubli', 'hubballi'},
+    {'annigeri', 'annegiri'},
+    {'hubli', 'hubballi', 'hubli dharwad', 'hubballi dharwad', 'hubli-dharwad', 'hubballi-dharwad'},
+    {'panaji', 'panjim'},
+    {'margao', 'madgaon'},
+    {'lucknow', 'lakhnau'},
     {'bengaluru', 'bangalore'},
     {'mangaluru', 'mangalore'},
     {'mysuru', 'mysore'},
@@ -1463,7 +1748,7 @@ def _city_matches_result(city_filter, geo_result, area_boundary=None):
     variants = [v for v in variants if v]
     osm_addr = geo_result.get("osm_address") or {}
     osm_vals = " ".join(str(osm_addr.get(k) or '') for k in ('city', 'town', 'village', 'municipality', 'county', 'state_district', 'suburb'))
-    hay = _normalize_text(f"{geo_result.get('city', '')} {osm_vals} {geo_result.get('formatted_address', '')}")
+    hay = _normalize_text(f"{geo_result.get('city', '')} {geo_result.get('state', '')} {osm_vals} {geo_result.get('formatted_address', '')}")
     if not hay:
         return False
     return any(re.search(rf'\b{re.escape(v)}\b', hay) for v in variants)
@@ -1485,9 +1770,9 @@ def resolve_area_boundary(area_query):
     query_with_india = raw if re.search(r'\bindia\b', raw, re.IGNORECASE) else f"{raw}, India"
     results = _forward_geocode_google_list(query_with_india, max_results=5)
     if not results:
-        results = _forward_geocode_nominatim_list(query_with_india, max_results=5)
-    if not results:
         results = _validate_with_google_places_list(query_with_india, max_results=5)
+    if not results:
+        results = _forward_geocode_nominatim_list(query_with_india, max_results=5)
     if not results:
         return None
 
@@ -1625,7 +1910,7 @@ def _is_coordinate_in_area(lat, lon, area_boundary, geo_result=None, area_name='
 
     return True, ""
 
-def verify_and_rank_candidates(candidates, visible_text=None, city_explicitly_visible=False, city_filter=''):
+def verify_and_rank_candidates(candidates, visible_text=None, city_explicitly_visible=False, city_filter='', deadline_ts=None, max_queries=6):
     """
     Evaluate multiple AI candidate places + regional queries across
     Google Places API, Google Maps Geocoding API, and OpenStreetMap Nominatim.
@@ -1653,26 +1938,39 @@ def verify_and_rank_candidates(candidates, visible_text=None, city_explicitly_vi
         g_places = _validate_with_google_places_list(q, max_results=5, location_bounds=search_bounds if strict_bounded else None)
         if g_places:
             results.extend(g_places)
-        g_geo = _forward_geocode_google_list(q, max_results=5, location_bounds=search_bounds if strict_bounded else None)
-        if g_geo:
-            results.extend(g_geo)
         if not results:
-            results.extend(_forward_geocode_nominatim_list(
+            g_geo = _forward_geocode_google_list(q, max_results=5, location_bounds=search_bounds if strict_bounded else None)
+            if g_geo:
+                results.extend(g_geo)
+        if not results:
+            nom_res = _forward_geocode_nominatim_list(
                 q,
                 max_results=5,
                 location_bounds=search_bounds if strict_bounded else None,
                 strict_bounded=strict_bounded
-            ))
+            )
+            if nom_res:
+                results.extend(nom_res)
+        if not results:
+            arc_res = _forward_geocode_arcgis_list(
+                q,
+                max_results=5,
+                location_bounds=search_bounds if strict_bounded else None
+            )
+            if arc_res:
+                results.extend(arc_res)
         query_cache[cache_k] = results
         return results
 
     seen_queries = set()
     live_query_count = 0
-    max_live_queries = 5 if city_filter else 4
+    max_live_queries = max(2, int(max_queries or 6))
     strong_auto_found = False
+
+    # Build per-candidate query lists first, then interleave round-robin so top candidates
+    # across multiple cities (e.g., Gadag, Hubli, Annigeri, Goa, Uttar Pradesh) are all tested.
+    candidate_queues = []
     for cand in candidates:
-        if live_query_count >= max_live_queries or strong_auto_found:
-            break
         cand_name = str(cand.get('landmark') or cand.get('name') or cand.get('location_name') or '').strip()
         cand_city = str(cand.get('city') or '').strip()
         cand_state = str(cand.get('state') or '').strip()
@@ -1693,30 +1991,35 @@ def verify_and_rank_candidates(candidates, visible_text=None, city_explicitly_vi
         has_distinctive_cand = bool([t for t in _distinctive_tokens(cand_name) if len(t) >= 2]) or len(_compact_text(cand_name)) >= 6
 
         queries = []
-        for nv in name_variants:
-            if city_filter:
-                area_primary = city_filter.split(',')[0].strip()
-                area_state = (area_boundary or {}).get('state', '')
-                area_country = (area_boundary or {}).get('country') or 'India'
-                if cand_street and cand_street.lower() not in nv.lower():
-                    queries.append((", ".join([p for p in [nv, cand_street, area_primary, area_state, area_country] if p]), nv, True, True))
-                constrained_parts = [p for p in [nv, area_primary, area_state, area_country] if p]
-                queries.append((", ".join(constrained_parts), nv, True, True))
+        if city_filter:
+            area_primary = city_filter.split(',')[0].strip()
+            area_state = (area_boundary or {}).get('state', '')
+            area_country = (area_boundary or {}).get('country') or 'India'
+            for nv in name_variants:
                 queries.append((f"{nv}, {area_primary}, India", nv, True, True))
+                if cand_street and cand_street.lower() not in nv.lower():
+                    queries.append((", ".join([p for p in [nv, cand_street, area_primary, area_country] if p]), nv, True, True))
+                if area_state and area_state.lower() != area_primary.lower():
+                    queries.append((", ".join([p for p in [nv, area_primary, area_state, area_country] if p]), nv, True, True))
                 city_toks = set(_city_variants(area_primary)) | set(_city_variants(cand_city))
                 core_tokens = [t for t in _distinctive_tokens(nv) if len(t) >= 5 and t not in city_toks]
                 if core_tokens and nv == cand_name:
                     queries.append((f"{core_tokens[0]}, {area_primary}, India", nv, True, True))
-            else:
-                target_country = cand_country if not is_explicit_foreign_country(cand_country) and cand_country else "India"
+        else:
+            target_country = cand_country if not is_explicit_foreign_country(cand_country) and cand_country else "India"
+            # Put concise "<variant>, <city>, India" queries first across variants so both Google Places and Nominatim hit fast
+            for nv in name_variants:
+                if cand_city:
+                    queries.append((f"{nv}, {cand_city}, India", nv, True, False))
+                elif cand_state:
+                    queries.append((f"{nv}, {cand_state}, {target_country}", nv, False, False))
+            for nv in name_variants[:2]:
                 if cand_street and cand_street.lower() not in nv.lower():
                     queries.append((", ".join([p for p in [nv, cand_street, cand_city, cand_state, target_country] if p]), nv, True, False))
                 specific_parts = [p for p in [nv, cand_city, cand_state, target_country] if p]
                 queries.append((", ".join(specific_parts), nv, True, False))
-                if cand_city:
-                    queries.append((f"{nv}, {cand_city}, India", nv, True, False))
-                if cand_pin and _PIN_CODE_RE.fullmatch(cand_pin):
-                    queries.append((f"{nv}, {cand_pin}, India", nv, True, False))
+                if cand_pin and cand_city and _PIN_CODE_RE.fullmatch(cand_pin):
+                    queries.append((f"{nv}, {cand_city}, {cand_pin}, India", nv, True, False))
                 if not city_explicitly_visible and cand_state:
                     queries.append((f"{nv}, {cand_state}, {target_country}", nv, False, False))
                 if not city_explicitly_visible and not cand_state and has_distinctive_cand:
@@ -1735,10 +2038,22 @@ def verify_and_rank_candidates(candidates, visible_text=None, city_explicitly_vi
                 sq_india = sq if re.search(r'\bindia\b', sq, flags=re.IGNORECASE) else f"{sq}, India"
                 queries.append((sq_india, name_variants[0], False, False))
 
-        for q, q_label_nv, was_city_specific, strict_in_city in queries:
+        if queries:
+            candidate_queues.append((cand, cand_name, cand_city, cand_state, cand_country, queries))
+
+    interleaved_tasks = []
+    max_q_len = max((len(q_info[5]) for q_info in candidate_queues), default=0)
+    for qi in range(max_q_len):
+        for cand_info in candidate_queues:
+            if qi < len(cand_info[5]):
+                q, q_label_nv, was_city_specific, strict_in_city = cand_info[5][qi]
+                interleaved_tasks.append((cand_info[0], cand_info[1], cand_info[2], cand_info[3], cand_info[4], q, q_label_nv, was_city_specific, strict_in_city))
+
+    for cand, cand_name, cand_city, cand_state, cand_country, q, q_label_nv, was_city_specific, strict_in_city in interleaved_tasks:
+        if True:
             if not q or q.lower() in seen_queries:
                 continue
-            if live_query_count >= max_live_queries or strong_auto_found:
+            if live_query_count >= max_live_queries or strong_auto_found or (deadline_ts and _time.monotonic() >= deadline_ts):
                 break
             seen_queries.add(q.lower())
             live_query_count += 1
@@ -1763,25 +2078,6 @@ def verify_and_rank_candidates(candidates, visible_text=None, city_explicitly_vi
                         if bounds_reason:
                             rejected_notes.append(f"{q}: {bounds_reason}")
                         continue
-                else:
-                    # Automatic mode: also validate candidate coordinates against its target city/locality boundary
-                    auto_city = cand_city if (city_explicitly_visible and cand_city) else (geo.get("city") or cand_city)
-                    auto_area_q = ", ".join(filter(None, [auto_city, geo.get("state") or cand_state, geo.get("country") or cand_country]))
-                    if auto_city and auto_area_q:
-                        auto_boundary = resolve_area_boundary(auto_area_q)
-                        if auto_boundary:
-                            in_auto_bounds, auto_reason = _is_coordinate_in_area(
-                                geo.get("latitude"),
-                                geo.get("longitude"),
-                                auto_boundary,
-                                geo_result=geo,
-                                area_name=auto_city,
-                                check_poi_center=True
-                            )
-                            if not in_auto_bounds:
-                                if auto_reason:
-                                    rejected_notes.append(f"{q}: {auto_reason}")
-                                continue
 
                 eval_cand = dict(cand)
                 if strict_in_city and city_filter:
@@ -1796,7 +2092,13 @@ def verify_and_rank_candidates(candidates, visible_text=None, city_explicitly_vi
                     if printed_diff_city:
                         rejected_notes.append(f"Visible signage explicitly specifies '{cand_city}', outside selected area '{city_filter}'.")
                         continue
-                    eval_cand['city'] = city_filter.split(',')[0].strip()
+                    is_state_filter = bool(
+                        area_boundary
+                        and area_boundary.get('state')
+                        and _normalize_text(area_boundary['state']) in set(_city_variants(city_filter))
+                    )
+                    if not is_state_filter:
+                        eval_cand['city'] = city_filter.split(',')[0].strip()
                     if area_boundary and area_boundary.get('state'):
                         eval_cand['state'] = area_boundary['state']
                     if area_boundary and area_boundary.get('country'):
@@ -1858,7 +2160,7 @@ def verify_and_rank_candidates(candidates, visible_text=None, city_explicitly_vi
                         "candidate": eval_cand
                     }
                     verified_pool.append(candidate_entry)
-                    if not city_filter and google_verified and match_score >= 76.0 and was_city_specific:
+                    if (google_verified or match_score >= 78.0) and match_score >= 76.0 and was_city_specific and (live_query_count >= min(2, len(candidate_queues)) or len(verified_pool) >= 2):
                         strong_auto_found = True
                 elif reason:
                     rejected_notes.append(f"{q}: {reason}")
@@ -1890,14 +2192,15 @@ def verify_and_rank_candidates(candidates, visible_text=None, city_explicitly_vi
                 if dist_km < 15.0:
                     same_urban_area = True
             if c1 and c2 and not same_urban_area and (best["combined_rank"] - second["combined_rank"]) < 3.5:
-                rejected_notes.insert(
-                    0,
-                    f"Ambiguous close matches across cities ('{best.get('place_name')}, {best.get('city')}' vs '{second.get('place_name')}, {second.get('city')}')."
-                )
-                best = None
+                if not (best.get("google_verified") and float(best.get("evidence_score") or 0.0) >= 68.0):
+                    rejected_notes.insert(
+                        0,
+                        f"Ambiguous close matches across cities ('{best.get('place_name')}, {best.get('city')}' vs '{second.get('place_name')}, {second.get('city')}')."
+                    )
+                    best = None
 
-    # Enrich winning Google Places result with reverse geocoding address if needed
-    if best and best.get("provider") == "Google Places API":
+    # Enrich winning Google Places result with reverse geocoding address only when address/city is missing
+    if best and best.get("provider") == "Google Places API" and (not best.get("formatted_address") or not best.get("city")):
         geo_rev = reverse_geocode(best["latitude"], best["longitude"])
         if geo_rev:
             best["formatted_address"] = geo_rev.get("address") or best["formatted_address"]
@@ -1926,7 +2229,9 @@ def validate_candidate_place(location_name='', landmark='', city='', state='', c
         [cand],
         visible_text=[landmark or location_name],
         city_explicitly_visible=False,
-        city_filter=city_filter
+        city_filter=city_filter,
+        deadline_ts=_time.monotonic() + 12.0,
+        max_queries=4
     )
     return best
 
@@ -1958,16 +2263,10 @@ def _prepare_ai_image_bytes(pil_image, raw_bytes, mime_type):
 _GEMINI_MODEL_COOLDOWN = {}
 _GEMINI_MODELS_CACHE = {"ts": 0.0, "key_tail": "", "models": []}
 _GEMINI_PREFERRED_ORDER = [
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-3.5-flash",
-    "gemini-3.1-flash-lite-preview",
-    "gemini-flash-latest",
-    "gemini-flash-lite-latest",
     "gemini-3-flash-preview",
-    "gemini-3.6-flash",
-    "gemini-3.7-flash",
-    "gemini-3.8-flash"
+    "gemini-flash-lite-latest",
+    "gemini-3.1-flash-lite",
+    "gemini-3.1-flash-lite-preview"
 ]
 _GEMINI_EXCLUDED_SUBSTRINGS = (
     "tts", "transcribe", "embedding", "imagen", "veo", "aqa",
@@ -1987,16 +2286,15 @@ def _is_gemini_auth_error(http_code, err_body):
 
 def _discover_available_gemini_models(api_key):
     """
-    Query Google Gemini /v1beta/models once per 5 minutes to restrict inference strictly
-    to active multimodal vision models enabled on the configured API key.
-    Returns (ordered_models_list, auth_error_message_or_None).
+    Return the fastest curated multimodal Gemini models immediately without
+    blocking every cold start on a slow /v1beta/models listing call.
     """
     now_ts = _time.time()
     key_tail = api_key[-8:] if api_key else ""
     if (
         _GEMINI_MODELS_CACHE["models"]
         and _GEMINI_MODELS_CACHE["key_tail"] == key_tail
-        and (now_ts - _GEMINI_MODELS_CACHE["ts"]) < 300.0
+        and (now_ts - _GEMINI_MODELS_CACHE["ts"]) < 600.0
     ):
         return list(_GEMINI_MODELS_CACHE["models"]), None
 
@@ -2005,41 +2303,7 @@ def _discover_available_gemini_models(api_key):
     if custom_model:
         preferred = [custom_model] + [m for m in preferred if m != custom_model]
 
-    try:
-        req = urllib.request.Request(
-            f"https://generativelanguage.googleapis.com/v1beta/models?key={urllib.parse.quote(api_key, safe='')}",
-            headers={'User-Agent': 'GeoVision-AI-Backend/3.3'}
-        )
-        with urllib.request.urlopen(req, timeout=6) as resp:
-            if resp.status == 200:
-                payload = json.loads(resp.read().decode('utf-8'))
-                available = []
-                for entry in (payload.get('models') or []):
-                    m_name = str(entry.get('name') or '').replace('models/', '').strip()
-                    methods = entry.get('supportedGenerationMethods') or []
-                    if not m_name or 'generateContent' not in methods:
-                        continue
-                    low = m_name.lower()
-                    if 'gemini' not in low or any(bad in low for bad in _GEMINI_EXCLUDED_SUBSTRINGS):
-                        continue
-                    available.append(m_name)
-
-                if available:
-                    avail_set = set(available)
-                    ordered = [m for m in preferred if m in avail_set]
-                    # Append additional discovered flash vision models only if curated list had none or backup needed
-                    if not ordered:
-                        ordered = [m for m in available if 'flash' in m.lower()][:4] or available[:4]
-                    _GEMINI_MODELS_CACHE.update({"ts": now_ts, "key_tail": key_tail, "models": ordered})
-                    return list(ordered), None
-    except urllib.error.HTTPError as he:
-        err_body = he.read().decode('utf-8', errors='ignore')
-        sys.stderr.write(f"Gemini model discovery HTTP {he.code}: {err_body[:180]}\n")
-        if _is_gemini_auth_error(he.code, err_body):
-            return [], f"Gemini API key rejected (HTTP {he.code}). Check GEMINI_API_KEY in backend/.env."
-    except Exception as e:
-        sys.stderr.write(f"Gemini model discovery fallback: {e}\n")
-
+    _GEMINI_MODELS_CACHE.update({"ts": now_ts, "key_tail": key_tail, "models": preferred})
     return preferred, None
 
 def _build_no_match_payload(error_code="NO_CITY_MATCH", city_filter="", candidates=None, visible_text=None, city_explicit=False, model_used="", source_type="AI_ESTIMATE", ai_visual_clues=None, ai_reasoning="", alternative_matches=None):
@@ -2085,7 +2349,7 @@ def _build_no_match_payload(error_code="NO_CITY_MATCH", city_filter="", candidat
         "alternative_matches": alternative_matches if candidates else []
     }
 
-def call_gemini_vision(image_bytes, mime_type, api_key, city_filter=''):
+def call_gemini_vision(image_bytes, mime_type, api_key, city_filter='', deadline_ts=None):
     """
     Analyzes uploaded image using Google Gemini Vision API.
     Dynamically selects active vision models available to the configured API key.
@@ -2145,7 +2409,7 @@ def call_gemini_vision(image_bytes, mime_type, api_key, city_filter=''):
         "1. PERMANENT SIGNAGE vs WATERMARKS: Record permanent physical signage, shop boards, street/locality signs, PIN codes, and RTO/phone clues in visible_text. Treat social-media handles/photo watermarks only as weak hints.\n"
         "2. HONEST CITY & PLACE CERTAINTY: Set city_explicitly_visible=true ONLY if the city/town/village name is printed in the photo OR the landmark is nationally unmistakable. Otherwise set city_explicitly_visible=false and provide 3-5 realistic Indian candidates.\n"
         "3. EVERYDAY PLACES WELCOMED, GENERIC ROOMS REJECTED: Recognize local shops/businesses/streets/villages when visual or OCR clues clearly exist; only reject blurry/blank/generic walls with no identifying features.\n"
-        "4. PAN-INDIA COVERAGE ACROSS ALL STATES, UTs, TOWNS & VILLAGES: Do NOT default to Bengaluru, Delhi, or Mumbai.\n"
+        "4. PAN-INDIA COVERAGE ACROSS ALL STATES, UTs, TOWNS & VILLAGES: Recognize places across Karnataka (including Gadag, Gadag-Betageri, Hubli/Hubballi, Annigeri, Dharwad, Mysuru, Bengaluru), Goa (Panaji, Old Goa, Margao, Mapusa, beaches/churches/forts), Uttar Pradesh (Agra, Lucknow, Varanasi, Ayodhya, Mathura, Prayagraj), and every Indian state/UT — read Kannada, Devanagari/Hindi, Konkani, Marathi, and English signage accurately and do NOT default to Bengaluru, Delhi, or Mumbai.\n"
         "5. INDIA-ONLY & NO INVENTED COORDINATES: Every candidate MUST have country=\"India\", and ALWAYS set latitude=null and longitude=null.\n\n"
         "Respond with a STRICT JSON object only (no markdown fences):\n"
         "If uncertain, outside India, or unidentifiable:\n"
@@ -2222,26 +2486,47 @@ def call_gemini_vision(image_bytes, mime_type, api_key, city_filter=''):
 
     attempt_errors = []
     saw_rate_limit = False
-    gemini_start_ts = _time.time()
-    max_gemini_budget_sec = 46.0
-    max_gemini_attempts = 5
+    gemini_start_ts = _time.monotonic()
+    max_gemini_budget_sec = 22.0
+    max_gemini_attempts = 3
     attempts_done = 0
     for model in models:
-        if attempts_done >= max_gemini_attempts or (_time.time() - gemini_start_ts) >= max_gemini_budget_sec:
+        elapsed_gemini = _time.monotonic() - gemini_start_ts
+        remaining_budget = max_gemini_budget_sec - elapsed_gemini
+        if deadline_ts is not None:
+            remaining_budget = min(remaining_budget, (deadline_ts - 10.0) - _time.monotonic())
+        if attempts_done >= max_gemini_attempts or remaining_budget <= 2.5:
             break
         attempts_done += 1
+        req_timeout = min(12.0, max(4.0, remaining_budget))
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
         try:
             req_data = json.dumps(payload).encode('utf-8')
-            req = urllib.request.Request(
-                url,
-                data=req_data,
-                headers={'Content-Type': 'application/json'},
-                method='POST'
-            )
-            with urllib.request.urlopen(req, timeout=11) as resp:
-                if resp.status == 200:
+            http_sess = _get_http_session()
+            if http_sess is not None:
+                resp = http_sess.post(
+                    url,
+                    data=req_data,
+                    headers={'Content-Type': 'application/json'},
+                    timeout=req_timeout
+                )
+                resp_status = resp.status_code
+                raw_body = resp.text
+                if resp_status >= 400:
+                    raise urllib.error.HTTPError(url, resp_status, raw_body, resp.headers, io.BytesIO(raw_body.encode('utf-8')))
+            else:
+                req = urllib.request.Request(
+                    url,
+                    data=req_data,
+                    headers={'Content-Type': 'application/json'},
+                    method='POST'
+                )
+                with urllib.request.urlopen(req, timeout=req_timeout) as resp:
+                    resp_status = resp.status
                     raw_body = resp.read().decode('utf-8')
+
+            if resp_status == 200:
+                if True:
                     parsed_resp = json.loads(raw_body)
                     candidates = parsed_resp.get('candidates', [])
                     if not candidates:
@@ -2325,11 +2610,13 @@ def call_gemini_vision(image_bytes, mime_type, api_key, city_filter=''):
                                 )
 
                             # Verify ALL candidates across both geographical boundary & visual evidence checks
+                            verify_deadline = deadline_ts if deadline_ts is not None else (_time.monotonic() + 18.0)
                             validated, verification_notes, in_city_matches, outside_city_matches = verify_and_rank_candidates(
                                 candidate_pool,
                                 visible_text=visible_text,
                                 city_explicitly_visible=city_explicit,
-                                city_filter=city_filter
+                                city_filter=city_filter,
+                                deadline_ts=verify_deadline
                             )
 
                             formatted_city_candidates = [
@@ -2724,6 +3011,19 @@ def analyze_image():
                 no_match["exif_message"] = exif_message
                 return jsonify(no_match), 422
 
+        exif_google_details = None
+        if location_name and not location_name.startswith("Verified Indian Location"):
+            near_places = _validate_with_google_places_list(
+                ", ".join(filter(None, [location_name, city, state, "India"])),
+                max_results=1
+            )
+            if near_places and _haversine_km(lat, lon, near_places[0]["latitude"], near_places[0]["longitude"]) <= 2.0:
+                exif_google_details = near_places[0].get("google_place_details")
+        if not exif_google_details:
+            near_places = _search_nearby_google_places(lat, lon, max_results=1, radius_meters=500)
+            if near_places:
+                exif_google_details = near_places[0].get("google_place_details")
+
         verification_facts = [
             "Provider: Hardware Camera EXIF GPS (WGS-84)",
             f"Coordinates: {lat:.6f}°, {lon:.6f}°" + (f" ({alt:.1f} m ASL)" if alt is not None else ""),
@@ -2757,7 +3057,8 @@ def analyze_image():
             "is_estimate": False,
             "match_precision": "hardware_exif_gps",
             "place_validated": True,
-            "place_verified_by_google": bool(geo and 'Google' in geo.get('provider', '')),
+            "place_verified_by_google": bool(exif_google_details or (geo and 'Google' in geo.get('provider', ''))),
+            "google_place_details": exif_google_details,
             "validation_provider": "WGS-84 Hardware EXIF Sensor",
             "source_type": "EXIF_GPS",
             "verification_status": "VERIFIED_HARDWARE_GPS",
@@ -2791,8 +3092,9 @@ def analyze_image():
             "exif_message": exif_message
         }), 503
 
+    analysis_deadline = _time.monotonic() + 38.0
     ai_bytes, ai_mime = _prepare_ai_image_bytes(pil_image, file_bytes, mime_type)
-    ai_result = call_gemini_vision(ai_bytes, ai_mime, api_key, city_filter=city_filter)
+    ai_result = call_gemini_vision(ai_bytes, ai_mime, api_key, city_filter=city_filter, deadline_ts=analysis_deadline)
     ai_result["exif_status"] = exif_status
     ai_result["exif_message"] = exif_message
 
@@ -2929,6 +3231,7 @@ def validate_place_endpoint():
         "place_validated": google_verified,
         "place_verified_by_google": google_verified,
         "validation_provider": validated.get('provider', 'Geocoding'),
+        "google_place_details": validated.get('google_place_details'),
         "source_type": "AI_ESTIMATE",
         "verification_status": "AI_ESTIMATE_VALIDATED_PLACE" if google_verified else "AI_ESTIMATE_OSM_MATCH",
         "result_reason": validated.get('match_reason') or f"Lookup via {validated.get('provider', 'Geocoding')}.",
@@ -3035,6 +3338,174 @@ def clear_history_endpoint():
             "message": f"Failed to clear Supabase history: {err}"
         }), status if status >= 400 else 502
     return jsonify({"success": True}), 200
+
+_LOCATION_CONTENTS_CACHE = {}
+
+@app.route('/api/location-contents', methods=['POST'])
+def location_contents_endpoint():
+    """
+    Fetch rich Google Places (New) location contents for any Indian city, town, or state
+    (e.g., Gadag, Hubli, Annigeri, Goa, Uttar Pradesh) using server-side Google API keys.
+    """
+    payload = request.get_json(silent=True) or {}
+    area_query = str(payload.get('areaQuery') or payload.get('area') or '').strip()
+    search_query = str(payload.get('searchQuery') or payload.get('query') or '').strip()
+    category = str(payload.get('category') or 'all').strip().lower()
+    raw_lat = payload.get('latitude')
+    raw_lng = payload.get('longitude')
+
+    lat_f = None
+    lng_f = None
+    if raw_lat is not None and raw_lng is not None:
+        try:
+            cand_lat = float(raw_lat)
+            cand_lng = float(raw_lng)
+            if is_within_india_bounds(cand_lat, cand_lng):
+                lat_f, lng_f = cand_lat, cand_lng
+        except (TypeError, ValueError):
+            pass
+
+    if not area_query and lat_f is None:
+        return jsonify({
+            "success": False,
+            "areaOverview": None,
+            "places": [],
+            "error": "Enter an Indian city, town, or state to load Google location contents."
+        }), 400
+
+    cache_key = (
+        area_query.lower(),
+        search_query.lower(),
+        category,
+        round(lat_f, 3) if lat_f is not None else None,
+        round(lng_f, 3) if lng_f is not None else None
+    )
+    cached_entry = _LOCATION_CONTENTS_CACHE.get(cache_key)
+    if cached_entry and (_time.time() - cached_entry["ts"]) < 300.0:
+        return jsonify(cached_entry["payload"]), 200
+
+    area_overview = None
+    bounds_bias = None
+    is_state_area = False
+    if area_query:
+        area_q = area_query if re.search(r'\bindia\b', area_query, re.IGNORECASE) else f"{area_query}, India"
+        ov_items = _validate_with_google_places_list(area_q, max_results=1)
+        if ov_items:
+            ov = ov_items[0]
+            area_overview = {
+                "placeName": ov.get("place_name"),
+                "formattedAddress": ov.get("formatted_address"),
+                "latitude": ov.get("latitude"),
+                "longitude": ov.get("longitude"),
+                "city": ov.get("city"),
+                "state": ov.get("state"),
+                "country": ov.get("country"),
+                "provider": ov.get("provider"),
+                "googlePlaceDetails": ov.get("google_place_details")
+            }
+            ov_types = {str(t).lower() for t in (ov.get("types") or [])}
+            is_state_area = (
+                "administrative_area_level_1" in ov_types
+                or (ov.get("state") and _normalize_text(ov.get("state")) == _normalize_text(area_query.split(",")[0]))
+            )
+            if not is_state_area:
+                bounds_bias = {
+                    "south": max(INDIA_GEO_BOUNDS["lat_min"], ov["latitude"] - 0.15),
+                    "north": min(INDIA_GEO_BOUNDS["lat_max"], ov["latitude"] + 0.15),
+                    "west": max(INDIA_GEO_BOUNDS["lon_min"], ov["longitude"] - 0.15),
+                    "east": min(INDIA_GEO_BOUNDS["lon_max"], ov["longitude"] + 0.15)
+                }
+
+    if not bounds_bias and lat_f is not None and lng_f is not None:
+        bounds_bias = {
+            "south": max(INDIA_GEO_BOUNDS["lat_min"], lat_f - 0.12),
+            "north": min(INDIA_GEO_BOUNDS["lat_max"], lat_f + 0.12),
+            "west": max(INDIA_GEO_BOUNDS["lon_min"], lng_f - 0.12),
+            "east": min(INDIA_GEO_BOUNDS["lon_max"], lng_f + 0.12)
+        }
+
+    category_queries = {
+        "all": f"popular landmarks temples markets and attractions in {area_query}, India" if area_query else "",
+        "landmarks": f"temples historical landmarks monuments and tourist spots in {area_query}, India" if area_query else "",
+        "markets": f"supermarkets shopping markets restaurants and commercial places in {area_query}, India" if area_query else "",
+        "civic": f"railway station bus stand schools colleges hospitals and offices in {area_query}, India" if area_query else ""
+    }
+
+    text_places = []
+    if search_query:
+        primary_area = area_query.split(',')[0].strip() if area_query else ''
+        if primary_area and primary_area.lower() not in search_query.lower():
+            scoped_q = f"{search_query}, {area_query}, India"
+        else:
+            scoped_q = search_query if re.search(r'\bindia\b', search_query, re.IGNORECASE) else f"{search_query}, India"
+        text_places = _validate_with_google_places_list(scoped_q, max_results=10, location_bounds=bounds_bias)
+    elif category != "nearby" and category_queries.get(category):
+        text_places = _validate_with_google_places_list(category_queries[category], max_results=10, location_bounds=bounds_bias)
+
+    nearby_places = []
+    if lat_f is not None and lng_f is not None and (category in ("nearby", "all") or not area_query):
+        nearby_places = _search_nearby_google_places(lat_f, lng_f, max_results=10, radius_meters=4000)
+    elif not search_query and not is_state_area and area_overview and len(text_places) < 4:
+        nearby_places = _search_nearby_google_places(
+            area_overview["latitude"],
+            area_overview["longitude"],
+            max_results=10,
+            radius_meters=5000
+        )
+
+    merged = []
+    seen_ids = set()
+    for item in [*text_places, *nearby_places]:
+        details = item.get("google_place_details") or {}
+        id_key = details.get("place_id") or f"{item['latitude']:.4f}_{item['longitude']:.4f}_{_normalize_text(item.get('place_name'))}"
+        if id_key in seen_ids:
+            continue
+        seen_ids.add(id_key)
+        merged.append({
+            "placeName": item.get("place_name"),
+            "formattedAddress": item.get("formatted_address"),
+            "latitude": item.get("latitude"),
+            "longitude": item.get("longitude"),
+            "city": item.get("city"),
+            "state": item.get("state"),
+            "country": item.get("country"),
+            "provider": item.get("provider"),
+            "googlePlaceDetails": {
+                "placeId": details.get("place_id", ""),
+                "displayName": details.get("display_name", ""),
+                "category": details.get("category", ""),
+                "editorialSummary": details.get("editorial_summary", ""),
+                "shortAddress": details.get("short_address", ""),
+                "formattedAddress": details.get("formatted_address", ""),
+                "rating": details.get("rating"),
+                "userRatingCount": details.get("user_rating_count"),
+                "googleMapsUri": details.get("google_maps_uri", ""),
+                "websiteUri": details.get("website_uri", ""),
+                "phone": details.get("phone", ""),
+                "businessStatus": details.get("business_status", ""),
+                "openingHours": details.get("opening_hours", []),
+                "types": details.get("types", [])
+            }
+        })
+
+    if not merged and not area_overview and _GOOGLE_PROVIDER_LAST_ERROR.get("places"):
+        return jsonify({
+            "success": False,
+            "areaOverview": None,
+            "places": [],
+            "error": _GOOGLE_PROVIDER_LAST_ERROR.get("places")
+        }), 502
+
+    result_payload = {
+        "success": bool(merged or area_overview),
+        "areaOverview": area_overview,
+        "places": merged[:12],
+        "provider": "Google Places (New) API"
+    }
+    if result_payload["success"]:
+        _LOCATION_CONTENTS_CACHE[cache_key] = {"ts": _time.time(), "payload": result_payload}
+
+    return jsonify(result_payload), 200
 
 def run():
     print(f"\n=======================================================")

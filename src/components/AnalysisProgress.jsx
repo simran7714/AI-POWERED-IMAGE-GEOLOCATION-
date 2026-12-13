@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useEffect, useState } from 'react'
 import { 
   Upload, 
   Binary, 
@@ -10,6 +10,16 @@ import {
 } from 'lucide-react'
 
 export default function AnalysisProgress({ currentStage, stageInfo }) {
+  const [elapsedSec, setElapsedSec] = useState(0)
+
+  useEffect(() => {
+    setElapsedSec(0)
+    const id = setInterval(() => {
+      setElapsedSec((prev) => prev + 1)
+    }, 1000)
+    return () => clearInterval(id)
+  }, [])
+
   const stages = [
     {
       id: 1,
@@ -55,7 +65,9 @@ export default function AnalysisProgress({ currentStage, stageInfo }) {
             <Loader2 className="w-4 h-4 text-sage animate-spin" />
             <span className="font-semibold uppercase tracking-wider">AI Geolocation Engine Active</span>
           </div>
-          <span className="text-sage dark:text-dark-sage font-bold">{progressPercent}% Completed</span>
+          <span className="text-sage dark:text-dark-sage font-bold">
+            {progressPercent}% • {elapsedSec}s / 60s
+          </span>
         </div>
 
         {/* Progress Bar Track */}

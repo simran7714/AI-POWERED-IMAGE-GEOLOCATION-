@@ -28,7 +28,7 @@ import {
   ExternalLink
 } from 'lucide-react'
 import AnalysisProgress from './AnalysisProgress'
-import { analyzeImageLocation, validateCandidatePlace } from '../services/api'
+import { analyzeImageLocation } from '../services/api'
 import { saveAnalysisToHistory, createImageThumbnail } from '../services/storage'
 
 // Geodesic direct distance using Haversine formula (km & miles)
@@ -104,95 +104,7 @@ export default function ImageAnalysis({
   // Current user GPS coordinates for bearing and distance calculation
   const [userCoords, setUserCoords] = useState(null)
   const [geoStatus, setGeoStatus] = useState('idle')
-  const [validatingAltIdx, setValidatingAltIdx] = useState(null)
-  const [altErrorMsg, setAltErrorMsg] = useState(null)
   const [cityQuery, setCityQuery] = useState('')
-  const [selectedCityCandidateIdx, setSelectedCityCandidateIdx] = useState(0)
-
-  const handleSelectCityCandidate = (cand, idx) => {
-    if (!cand || cand.latitude == null || cand.longitude == null) return
-    const lat = Number(Number(cand.latitude).toFixed(6))
-    const lng = Number(Number(cand.longitude).toFixed(6))
-    const finalCity = cand.city || analysisReport?.cityFilter || ''
-    const finalState = cand.state || analysisReport?.state || ''
-    const finalCountry = cand.country || analysisReport?.country || 'India'
-    const cNorm = finalCountry.toLowerCase().trim()
-    const withinIndia = lat >= 6.4 && lat <= 37.6 && lng >= 68.0 && lng <= 97.5 && (!cNorm || ['india', 'in', 'bharat', 'republic of india'].includes(cNorm))
-    if (!withinIndia) {
-      setAltErrorMsg('Only verified locations within India are supported.')
-      return
-    }
-    const region = [finalCity, finalState, finalCountry].filter(Boolean).join(', ')
-    const placeName = cand.name || cand.landmark || 'Selected Candidate'
-    const displayName = finalCity && !placeName.toLowerCase().includes(finalCity.toLowerCase())
-      ? `${placeName}, ${finalCity}`
-      : placeName
-    const providerName = cand.provider || analysisReport?.validationProvider || 'Geocoding'
-    const isGoogleCand = Boolean(cand.googleVerified || String(providerName).includes('Google'))
-
-    setSelectedCityCandidateIdx(idx)
-    const updatedReport = {
-      ...analysisReport,
-      success: true,
-      status: 'identified',
-      locationName: displayName,
-      landmark: placeName,
-      city: finalCity,
-      state: finalState,
-      country: finalCountry,
-      formattedAddress: cand.address || region,
-      region,
-      coordinates: {
-        latitude: lat,
-        longitude: lng,
-        altitude: null
-      },
-      withinIndia,
-      geographicClassification: withinIndia ? 'Within India Geographic Bounds' : 'Outside India Geographic Bounds',
-      verified: false,
-      isEstimate: true,
-      placeValidated: isGoogleCand,
-      placeVerifiedByGoogle: isGoogleCand,
-      validationProvider: providerName,
-      googlePlaceDetails: cand.googlePlaceDetails || null,
-      confidenceScore: cand.confidence ?? analysisReport?.confidenceScore ?? null,
-      verificationStatus: isGoogleCand
-        ? 'AI_ESTIMATE_VALIDATED_PLACE'
-        : 'AI_ESTIMATE_OSM_MATCH',
-      resultReason: cand.evidence || analysisReport?.resultReason || '',
-      verificationFacts: [
-        `Provider: ${providerName}${isGoogleCand ? ' (Geographically Verified)' : ' (Coordinate Lookup — Unverified by Google Places)'}`,
-        `Boundary Check: Passed within ${finalCity || 'target area'} (${lat.toFixed(5)}, ${lng.toFixed(5)})`,
-        cand.evidence || ''
-      ].filter(Boolean),
-      detectionMethod: `Gemini Vision AI + ${providerName}`
-    }
-    setAnalysisReport(updatedReport)
-    onAnalysisComplete(updatedReport)
-  }
-
-  const handleSelectAlternativeCandidate = async (alt, idx) => {
-    if (analysisReport?.cityFilter) return
-    setValidatingAltIdx(idx)
-    setAltErrorMsg(null)
-    const validated = await validateCandidatePlace(alt, analysisReport?.cityFilter || '')
-    setValidatingAltIdx(null)
-
-    if (!validated.success) {
-      setAltErrorMsg(validated.message || 'Could not verify coordinates for that candidate.')
-      return
-    }
-
-    const updatedReport = {
-      ...validated,
-      visibleText: analysisReport?.visibleText || [],
-      aiVisualClues: analysisReport?.aiVisualClues || analysisReport?.visualClues || [],
-      visualClues: analysisReport?.aiVisualClues || analysisReport?.visualClues || [],
-      alternativeMatches: analysisReport?.alternativeMatches || []
-    }
-    setAnalysisReport(updatedReport)
-    onAnalysisComplete(updatedReport)
-  }
 
   const detectUserLocation = () => {
     if (!navigator.geolocation) {
@@ -270,7 +182,6 @@ export default function ImageAnalysis({
       activeAbortRef.current = null
     }
     setErrorMsg(null)
-    setAltErrorMsg(null)
 
     const validMime = ACCEPTED_TYPES.includes(selectedFile.type)
     const validExt = /\.(jpe?g|png|webp|jfif)$/i.test(selectedFile.name || '')
@@ -288,7 +199,6 @@ export default function ImageAnalysis({
     analysisRunIdRef.current += 1
     setIsAnalyzing(false)
     setAnalysisReport(null)
-    setSelectedCityCandidateIdx(0)
     setImageDimensions(null)
     onAnalysisComplete(null)
 
@@ -359,7 +269,6 @@ export default function ImageAnalysis({
     setErrorMsg(null)
     setAnalysisReport(null)
     setCityQuery('')
-    setSelectedCityCandidateIdx(0)
     onCancelAutoAdvance?.()
     onAnalysisComplete(null)
     if (fileInputRef.current) {
@@ -399,9 +308,7 @@ export default function ImageAnalysis({
     onCancelAutoAdvance?.()
     setIsAnalyzing(true)
     setErrorMsg(null)
-    setAltErrorMsg(null)
     setAnalysisReport(null)
-    setSelectedCityCandidateIdx(0)
     setCurrentStage(1)
 
     try {
@@ -689,7 +596,7 @@ export default function ImageAnalysis({
                           handleCitySearch()
                         }
                       }}
-                      placeholder="Enter a city to narrow down the location..."
+                      placeholder="Leave empty for automatic detection, or enter a city/state (e.g. Gadag, Hubli, Goa)..."
                       className="w-full py-3 pl-3.5 pr-9 rounded-xl text-sm bg-white dark:bg-dark-graphite border border-softgrey dark:border-dark-border text-charcoal dark:text-dark-warmwhite placeholder:text-charcoal/45 dark:placeholder:text-dark-warmwhite/45 focus:outline-none focus:ring-2 focus:ring-sage/50 dark:focus:ring-dark-sage/50 disabled:opacity-60"
                     />
                     {cityQuery && (
@@ -704,6 +611,34 @@ export default function ImageAnalysis({
                         <X className="w-4 h-4" />
                       </button>
                     )}
+                  </div>
+
+                  {/* Quick Area Presets */}
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-[10px] font-mono uppercase text-charcoal/55 dark:text-dark-warmwhite/55 mr-0.5">
+                      Quick Areas:
+                    </span>
+                    {['Gadag', 'Hubli', 'Annigeri', 'Goa', 'Uttar Pradesh', 'Dharwad', 'Bengaluru', 'Mysuru', 'Mumbai', 'Delhi'].map((areaLabel) => {
+                      const activePreset = cityQuery.trim().toLowerCase() === areaLabel.toLowerCase()
+                      return (
+                        <button
+                          key={areaLabel}
+                          type="button"
+                          disabled={isAnalyzing}
+                          onClick={() => {
+                            onCancelAutoAdvance?.()
+                            setCityQuery(activePreset ? '' : areaLabel)
+                          }}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-all disabled:opacity-60 ${
+                            activePreset
+                              ? 'bg-sage dark:bg-dark-sage text-white dark:text-dark-charcoal border-sage dark:border-dark-sage'
+                              : 'bg-white dark:bg-dark-graphite text-charcoal/75 dark:text-dark-warmwhite/75 border-softgrey/80 dark:border-dark-border hover:border-sage/60'
+                          }`}
+                        >
+                          {areaLabel}
+                        </button>
+                      )
+                    })}
                   </div>
 
                   <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
@@ -781,8 +716,6 @@ export default function ImageAnalysis({
               const confidence = hasValidConfidence
                 ? (analysisReport.verified ? rawConfidence : Math.min(rawConfidence, isGoogleValidated ? 93 : 76))
                 : null
-              const aiCluesList = analysisReport.aiVisualClues || analysisReport.visualClues || []
-              const verificationFactsList = analysisReport.verificationFacts || []
 
               const distanceData = userCoords ? calculateHaversineDistance(userCoords.latitude, userCoords.longitude, targetLat, targetLng) : null
               const angleData = userCoords ? calculateCompassBearing(userCoords.latitude, userCoords.longitude, targetLat, targetLng) : null
@@ -930,6 +863,7 @@ export default function ImageAnalysis({
                               href={analysisReport.googlePlaceDetails.websiteUri}
                               target="_blank"
                               rel="noopener noreferrer"
+                              onClick={() => onCancelAutoAdvance?.()}
                               className="inline-flex items-center gap-1 text-sage dark:text-dark-sage font-semibold hover:underline"
                             >
                               <span>Website</span>
@@ -941,6 +875,7 @@ export default function ImageAnalysis({
                               href={analysisReport.googlePlaceDetails.googleMapsUri}
                               target="_blank"
                               rel="noopener noreferrer"
+                              onClick={() => onCancelAutoAdvance?.()}
                               className="inline-flex items-center gap-1 text-sage dark:text-dark-sage font-semibold hover:underline"
                             >
                               <span>Open Place on Google Maps</span>
@@ -948,38 +883,6 @@ export default function ImageAnalysis({
                             </a>
                           )}
                         </div>
-                      </div>
-                    )}
-
-                    {/* Clear distinction: Geographically Verified Facts vs AI-Observed Visual Clues */}
-                    {(verificationFactsList.length > 0 || analysisReport.resultReason) && (
-                      <div className="p-2.5 rounded-xl bg-white/80 dark:bg-dark-graphite/70 border border-softgrey/60 dark:border-dark-border space-y-1">
-                        <span className="text-[10px] font-mono uppercase font-bold text-sage dark:text-dark-sage block">
-                          {analysisReport.verified || isGoogleValidated ? 'Geographical Verification Facts' : 'Coordinate Lookup Summary'}
-                        </span>
-                        {(verificationFactsList.length > 0 ? verificationFactsList : [analysisReport.resultReason]).slice(0, 3).map((fact, idx) => (
-                          <p key={idx} className="text-[11px] text-charcoal/80 dark:text-dark-warmwhite/80 leading-snug">
-                            • {fact}
-                          </p>
-                        ))}
-                      </div>
-                    )}
-
-                    {(aiCluesList.length > 0 || (analysisReport.visibleText && analysisReport.visibleText.length > 0)) && (
-                      <div className="p-2.5 rounded-xl bg-ivory/80 dark:bg-dark-graphite/50 border border-softgrey/50 dark:border-dark-border space-y-1">
-                        <span className="text-[10px] font-mono uppercase font-bold text-charcoal/60 dark:text-dark-warmwhite/60 block">
-                          AI-Observed Visual Clues (Not Independent Verification)
-                        </span>
-                        {analysisReport.visibleText && analysisReport.visibleText.length > 0 && (
-                          <p className="text-[11px] text-charcoal/75 dark:text-dark-warmwhite/75 leading-snug">
-                            Signage read: {analysisReport.visibleText.slice(0, 3).join(' • ')}
-                          </p>
-                        )}
-                        {aiCluesList.slice(0, 2).map((clue, idx) => (
-                          <p key={idx} className="text-[11px] text-charcoal/75 dark:text-dark-warmwhite/75 leading-snug">
-                            • {clue}
-                          </p>
-                        ))}
                       </div>
                     )}
 
@@ -1081,99 +984,6 @@ export default function ImageAnalysis({
 
                   </div>
 
-                  {/* Multiple Verified Candidates Inside Entered City */}
-                  {analysisReport.cityFilter && analysisReport.cityCandidates && analysisReport.cityCandidates.length > 1 && (
-                    <div className="space-y-2 pt-2 border-t border-softgrey/60 dark:border-dark-border">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-charcoal/80 dark:text-dark-warmwhite/80">
-                          Other Matches in "{analysisReport.cityFilter}":
-                        </span>
-                        <span className="text-[10px] font-mono text-charcoal/55 dark:text-dark-warmwhite/55">
-                          Select to update map
-                        </span>
-                      </div>
-                      <div className="space-y-1.5">
-                        {analysisReport.cityCandidates.map((cand, idx) => {
-                          const isSelected = idx === selectedCityCandidateIdx
-                          return (
-                            <button
-                              key={`${cand.name}_${idx}`}
-                              type="button"
-                              onClick={() => handleSelectCityCandidate(cand, idx)}
-                              className={`w-full text-left p-2.5 rounded-xl border transition-all space-y-1 ${
-                                isSelected
-                                  ? 'bg-sage/10 dark:bg-dark-sage/15 border-sage dark:border-dark-sage'
-                                  : 'bg-cream/50 hover:bg-cream dark:bg-dark-charcoal/50 dark:hover:bg-dark-charcoal border-softgrey/70 dark:border-dark-border'
-                              }`}
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-xs font-bold text-charcoal dark:text-dark-warmwhite truncate">
-                                  {cand.name || cand.landmark}
-                                </span>
-                                <span className="text-[10px] font-mono font-bold text-sage dark:text-dark-sage shrink-0">
-                                  {cand.confidence}%
-                                </span>
-                              </div>
-                              {cand.address && (
-                                <p className="text-[11px] text-charcoal/65 dark:text-dark-warmwhite/65 truncate">
-                                  {cand.address}
-                                </p>
-                              )}
-                              <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-charcoal/55 dark:text-dark-warmwhite/55">
-                                <span>
-                                  {Number(cand.latitude).toFixed(5)}°, {Number(cand.longitude).toFixed(5)}°
-                                </span>
-                                <span className="font-semibold text-sage dark:text-dark-sage">
-                                  {isSelected ? 'Active ✓' : 'Plot →'}
-                                </span>
-                              </div>
-                            </button>
-                          )
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Alternative Candidate Locations (hidden when a city/area filter is active) */}
-                  {!analysisReport.cityFilter && analysisReport.alternativeMatches && analysisReport.alternativeMatches.length > 0 && (
-                    <div className="space-y-2 pt-2 border-t border-softgrey/60 dark:border-dark-border">
-                      <span className="text-xs font-semibold text-charcoal/70 dark:text-dark-warmwhite/70 block">
-                        Alternative Candidate Locations (Click to Inspect on Map):
-                      </span>
-                      {altErrorMsg && (
-                        <p className="text-[11px] text-red-600 dark:text-red-400">{altErrorMsg}</p>
-                      )}
-                      <div className="space-y-1.5">
-                        {analysisReport.alternativeMatches.map((alt, idx) => (
-                          <button
-                            key={idx}
-                            type="button"
-                            disabled={validatingAltIdx === idx}
-                            onClick={() => handleSelectAlternativeCandidate(alt, idx)}
-                            className="w-full text-left p-2.5 rounded-xl bg-cream/60 hover:bg-cream dark:bg-dark-charcoal/60 dark:hover:bg-dark-charcoal border border-softgrey/70 dark:border-dark-border transition-colors flex items-center justify-between gap-2 disabled:opacity-60"
-                          >
-                            <div className="min-w-0">
-                              <div className="text-xs font-bold text-charcoal dark:text-dark-warmwhite truncate">
-                                {alt.name || alt.landmark}
-                                <span className="ml-1.5 text-[10px] font-normal text-charcoal/60 dark:text-dark-warmwhite/60">
-                                  ({[alt.city, alt.state, alt.country].filter(Boolean).join(', ')})
-                                </span>
-                              </div>
-                              {alt.reason && (
-                                <div className="text-[11px] text-charcoal/65 dark:text-dark-warmwhite/65 truncate mt-0.5">
-                                  {alt.reason}
-                                </div>
-                              )}
-                            </div>
-                            <span className="text-[10px] font-mono font-bold text-sage dark:text-dark-sage shrink-0">
-                              {validatingAltIdx === idx ? 'Checking...' : 'Plot →'}
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
                   {/* Device GPS Status Bar */}
                   <div className="px-3.5 py-2.5 rounded-xl bg-ivory dark:bg-dark-charcoal/80 border border-softgrey/60 dark:border-dark-border text-xs flex items-center justify-between">
                     <div className="flex items-center gap-2 text-charcoal/70 dark:text-dark-warmwhite/70">
@@ -1186,7 +996,10 @@ export default function ImageAnalysis({
                     </div>
                     {!userCoords && (
                       <button
-                        onClick={detectUserLocation}
+                        onClick={() => {
+                          onCancelAutoAdvance?.()
+                          detectUserLocation()
+                        }}
                         className="text-[11px] font-bold text-sage dark:text-dark-sage hover:underline shrink-0"
                       >
                         Detect Location
@@ -1197,15 +1010,29 @@ export default function ImageAnalysis({
                   {/* Route & Map Action Button */}
                   <a
                     href="#map-explorer"
-                    onClick={() => onCancelAutoAdvance?.()}
-                    className="w-full py-3.5 px-4 rounded-xl font-bold text-sm bg-sage dark:bg-dark-sage text-white dark:text-dark-charcoal shadow-warm-sm hover:shadow-warm-md flex items-center justify-center gap-2 transition-all"
+                    onClick={(e) => {
+                      e.preventDefault()
+                      onCancelAutoAdvance?.()
+                      const mapEl = document.getElementById('map-explorer')
+                      if (mapEl) {
+                        mapEl.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                      }
+                    }}
+                    className="relative overflow-hidden w-full py-3.5 px-4 rounded-xl font-bold text-sm bg-sage dark:bg-dark-sage text-white dark:text-dark-charcoal shadow-warm-sm hover:shadow-warm-md flex items-center justify-center gap-2 transition-all"
                   >
-                    <Globe2 className="w-4 h-4" />
-                    <span>
+                    <Globe2 className="w-4 h-4 relative z-10" />
+                    <span className="relative z-10">
                       Inspect Place & Routing on Map Explorer
                       {autoAdvanceSeconds > 0 ? ` (${autoAdvanceSeconds}s)` : ''}
                     </span>
-                    <ArrowUpRight className="w-4 h-4 opacity-70" />
+                    <ArrowUpRight className="w-4 h-4 opacity-70 relative z-10" />
+                    {autoAdvanceSeconds > 0 && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute bottom-0 left-0 h-1 bg-white/45 dark:bg-dark-charcoal/40 transition-all duration-1000 ease-linear"
+                        style={{ width: `${(autoAdvanceSeconds / 3) * 100}%` }}
+                      />
+                    )}
                   </a>
 
                 </div>
@@ -1226,14 +1053,37 @@ export default function ImageAnalysis({
               const isNoMatchResult = Boolean(analysisReport.isNoMatch || noMatchErrors.has(analysisReport.error))
 
               if (isNoMatchResult) {
+                const failedArea = String(analysisReport.cityFilter || '').trim()
                 return (
-                  <div className="p-6 rounded-3xl bg-white dark:bg-dark-graphite border border-amber-500/40 dark:border-amber-400/30 shadow-warm-md">
-                    <div className="flex items-center gap-2.5 text-amber-700 dark:text-amber-300">
-                      <AlertCircle className="w-5 h-5 shrink-0" />
-                      <p className="text-sm font-semibold text-charcoal dark:text-dark-warmwhite">
-                        No reliable match found within the selected area.
-                      </p>
+                  <div className="p-6 rounded-3xl bg-white dark:bg-dark-graphite border border-amber-500/40 dark:border-amber-400/30 shadow-warm-md space-y-3">
+                    <div className="flex items-start gap-2.5 text-amber-700 dark:text-amber-300">
+                      <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
+                      <div className="space-y-1">
+                        <p className="text-sm font-semibold text-charcoal dark:text-dark-warmwhite">
+                          {failedArea
+                            ? `No reliable match found inside "${failedArea}".`
+                            : 'No reliable landmark match found automatically for this image.'}
+                        </p>
+                        <p className="text-xs text-charcoal/70 dark:text-dark-warmwhite/70">
+                          {failedArea
+                            ? 'This photograph may be from another city or state. Clear the City / Area filter to detect its real location automatically across India.'
+                            : 'Try uploading a sharper angle with visible signage or landmarks, or enter a nearby City / Area below.'}
+                        </p>
+                      </div>
                     </div>
+                    {failedArea && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCityQuery('')
+                          runAnalysis('')
+                        }}
+                        className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold bg-sage dark:bg-dark-sage text-white dark:text-dark-charcoal hover:opacity-90 transition-opacity"
+                      >
+                        <Search className="w-3.5 h-3.5" />
+                        <span>Search Automatically (All India)</span>
+                      </button>
+                    )}
                   </div>
                 )
               }

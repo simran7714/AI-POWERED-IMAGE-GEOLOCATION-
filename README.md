@@ -104,19 +104,39 @@ Five connected step cards:
 
 ## Getting Started
 
-### 1. Run the Frontend
+### Use the Same Workspace in VS Code and Antigravity
+Open this exact project folder (`AI POWERED IMAGE GEOLOCATION`) in **new Antigravity**, and open either the same folder or `AI POWERED IMAGE GEOLOCATION.code-workspace` in **VS Code** and **old Antigravity**. Both `.vscode/settings.json` and `AI POWERED IMAGE GEOLOCATION.code-workspace` enable one-second auto-save (`1000` ms), `git.autorefresh`, and file-watcher exclusions for large folders (`.venv`, `node_modules`, `dist`), so edits made in any of the three are flushed to the shared folder and appear in the others automatically. Do not open separate copies or clones if you want changes to stay in sync.
+
+To apply this same 3-editor sync configuration to another project folder:
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/sync-editors.ps1 -TargetPath "C:\path\to\your-other-project"
+```
+
+### 1. Run Frontend & Backend Together (Same in All 3 Editors)
+Use the unified launcher from **VS Code**, **old Antigravity**, or **new Antigravity** (press `F5` for Run & Debug, `Ctrl+Shift+B` for `Start Full App (Frontend + Backend)`, or run in terminal). It uses `.venv\Scripts\python.exe` automatically and reuses already-running ports (`5000` / `5173`) to avoid port conflicts:
+```bash
+npm run dev:all
+```
+To launch and automatically open `http://localhost:5173` in your browser:
+```bash
+npm run dev:open
+```
+
+### 2. Run Individually
+Frontend (`http://localhost:5173`):
 ```bash
 npm run dev
 ```
-The frontend will start at `http://localhost:5173`.
 
-### 2. Run the Companion Backend
+Companion Backend (`http://localhost:5000/api/health`, `http://localhost:5000/api/analyze`):
 The backend now includes real multimodal vision recognition via Google Gemini Vision API and hardware EXIF extraction:
+```bash
+npm run dev:backend
+```
+Or directly with Python:
 ```bash
 python backend/app.py
 ```
-- Health check: `http://localhost:5000/api/health`
-- Analyze endpoint: `http://localhost:5000/api/analyze`
 
 #### Configuring Worldwide Vision Recognition
 To identify images that lack embedded hardware GPS (e.g. photos from the web or social media):
