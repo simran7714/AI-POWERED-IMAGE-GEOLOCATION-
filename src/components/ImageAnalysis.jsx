@@ -28,7 +28,7 @@ import {
   ExternalLink
 } from 'lucide-react'
 import AnalysisProgress from './AnalysisProgress'
-import { analyzeImageLocation } from '../services/api'
+import { analyzeImageLocation, getSessionGeminiKey, setSessionGeminiKey } from '../services/api'
 import { saveAnalysisToHistory, createImageThumbnail } from '../services/storage'
 
 // Geodesic direct distance using Haversine formula (km & miles)
@@ -105,6 +105,7 @@ export default function ImageAnalysis({
   const [userCoords, setUserCoords] = useState(null)
   const [geoStatus, setGeoStatus] = useState('idle')
   const [cityQuery, setCityQuery] = useState('')
+  const [sessionKeyInput, setSessionKeyInput] = useState(() => getSessionGeminiKey())
 
   const detectUserLocation = () => {
     if (!navigator.geolocation) {
@@ -1099,6 +1100,48 @@ export default function ImageAnalysis({
                   <p className="text-sm font-medium text-charcoal/85 dark:text-dark-warmwhite/85 leading-relaxed">
                     {analysisReport.message || 'Analysis could not be completed due to a backend or service error.'}
                   </p>
+                  {(analysisReport.requires_key || analysisReport.error === 'INVALID_API_KEY') && (
+                    <div className="p-3.5 rounded-2xl bg-cream/70 dark:bg-dark-charcoal/70 border border-softgrey/80 dark:border-dark-border space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="text-[11px] font-mono font-bold uppercase tracking-wider text-charcoal/80 dark:text-dark-warmwhite/80">
+                          Session Gemini API Key (Optional)
+                        </span>
+                        <a
+                          href="https://aistudio.google.com/apikey"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-[11px] font-semibold text-sage dark:text-dark-sage hover:underline inline-flex items-center gap-1"
+                        >
+                          <span>Get Free Key</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </div>
+                      <p className="text-[11px] text-charcoal/65 dark:text-dark-warmwhite/65 leading-relaxed">
+                        For all visitors, set <code className="font-mono">GEMINI_API_KEY</code> in Vercel Project Settings &rarr; Environment Variables and redeploy. To test right now in this tab, paste your key below:
+                      </p>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="password"
+                          value={sessionKeyInput}
+                          onChange={(e) => setSessionKeyInput(e.target.value)}
+                          placeholder="AIza..."
+                          autoComplete="off"
+                          className="flex-1 px-3 py-2 rounded-xl text-xs font-mono bg-white dark:bg-dark-graphite border border-softgrey dark:border-dark-border text-charcoal dark:text-dark-warmwhite focus:outline-none focus:ring-2 focus:ring-sage/50"
+                        />
+                        <button
+                          type="button"
+                          disabled={!sessionKeyInput.trim() || isAnalyzing}
+                          onClick={() => {
+                            setSessionGeminiKey(sessionKeyInput.trim())
+                            runAnalysis(cityQuery.trim())
+                          }}
+                          className="px-4 py-2 rounded-xl text-xs font-bold bg-sage dark:bg-dark-sage text-white dark:text-dark-charcoal hover:opacity-90 transition-opacity disabled:opacity-50"
+                        >
+                          Save Key &amp; Retry
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   {analysisReport.exifMessage && (
                     <div className="p-3 rounded-xl bg-cream/60 dark:bg-dark-charcoal/60 border border-softgrey/70 dark:border-dark-border text-xs font-mono text-charcoal/70 dark:text-dark-warmwhite/70">
                       EXIF Status: {analysisReport.exifStatus || 'NO_EXIF_GPS'} — {analysisReport.exifMessage}

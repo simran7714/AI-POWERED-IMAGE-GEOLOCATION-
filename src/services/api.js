@@ -2,6 +2,65 @@ import exifr from 'exifr'
 
 const DEFAULT_API_URL = 'http://localhost:5000/api/analyze'
 const STORAGE_KEY_API_URL = 'geolocate_api_url'
+const SESSION_KEY_GEMINI_API = 'geolocate_session_gemini_key'
+let _publicConfigPromise = null
+let _cachedPublicConfig = null
+
+export function getSessionGeminiKey() {
+  try {
+    return (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(SESSION_KEY_GEMINI_API) : '')?.trim() || ''
+  } catch {
+    return ''
+  }
+}
+
+export function setSessionGeminiKey(key) {
+  try {
+    if (typeof sessionStorage === 'undefined') return
+    const cleaned = String(key || '').trim()
+    if (cleaned) {
+      sessionStorage.setItem(SESSION_KEY_GEMINI_API, cleaned)
+    } else {
+      sessionStorage.removeItem(SESSION_KEY_GEMINI_API)
+    }
+  } catch {
+    // Ignore storage errors in restricted environments
+  }
+}
+
+export async function getPublicClientConfig() {
+  if (_cachedPublicConfig) return _cachedPublicConfig
+  if (_publicConfigPromise) return _publicConfigPromise
+  _publicConfigPromise = (async () => {
+    const candidates = getBackendApiCandidates('/api/config')
+    for (const endpoint of candidates) {
+      try {
+        const controller = new AbortController()
+        const timer = setTimeout(() => controller.abort(), 3000)
+        const resp = await fetch(endpoint, { method: 'GET', signal: controller.signal })
+        clearTimeout(timer)
+        if (resp.ok) {
+          const data = await resp.json().catch(() => ({}))
+          _cachedPublicConfig = {
+            google_maps_js_api_key: String(data?.google_maps_js_api_key || '').trim(),
+            google_places_js_api_key: String(data?.google_places_js_api_key || '').trim()
+          }
+          return _cachedPublicConfig
+        }
+      } catch {
+        // Try next candidate
+      }
+    }
+    _cachedPublicConfig = { google_maps_js_api_key: '', google_places_js_api_key: '' }
+    return _cachedPublicConfig
+  })()
+  return _publicConfigPromise
+}
+
+function getOptionalGeminiHeaders() {
+  const sessionKey = getSessionGeminiKey()
+  return sessionKey ? { 'X-Gemini-Api-Key': sessionKey } : {}
+}
 
 function isLocalBrowserHost() {
   if (typeof window === 'undefined') return true
@@ -49,6 +108,7 @@ export async function checkBackendHealth(customUrl) {
 
       const response = await fetch(endpoint, {
         method: 'GET',
+        headers: getOptionalGeminiHeaders(),
         signal: controller.signal
       })
       clearTimeout(timeoutId)
@@ -239,7 +299,11 @@ export function loadGoogleMapsSdk(apiKey) {
 async function getGoogleMapsClient(timeoutMs = 8000) {
   if (typeof window === 'undefined' || window.__geolocateGoogleMapsAuthError) return null
   try {
-    const apiKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim()
+    let apiKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim()
+    if (!apiKey) {
+      const pubCfg = await getPublicClientConfig()
+      apiKey = String(pubCfg?.google_maps_js_api_key || '').trim()
+    }
     if (!apiKey) return window.google?.maps?.Map ? window.google.maps : null
     const loaded = await Promise.race([
       loadGoogleMapsSdk(apiKey),
@@ -759,11 +823,11 @@ const PLACES_NEW_RICH_FIELD_MASK = [
 ].join(',')
 
 function getBrowserPlacesApiKey() {
-  if (typeof import.meta === 'undefined' || !import.meta.env) return ''
-  return (
-    String(import.meta.env.VITE_GOOGLE_PLACES_API_KEY || '').trim() ||
-    String(import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim()
-  )
+  const buildMapsKey = typeof import.meta !== 'undefined' && import.meta.env
+    ? String(import.meta.env.VITE_GOOGLE_PLACES_API_KEY || import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim()
+    : ''
+  if (buildMapsKey) return buildMapsKey
+  return String(_cachedPublicConfig?.google_places_js_api_key || _cachedPublicConfig?.google_maps_js_api_key || '').trim()
 }
 
 function normalizeGooglePlaceDetails(details) {
@@ -1769,6 +1833,7 @@ export async function analyzeImageLocation(file, onStageUpdate, options = {}) {
     try {
       const candidateResp = await fetch(targetUrl, {
         method: 'POST',
+        headers: getOptionalGeminiHeaders(),
         body: formData,
         signal: controller.signal
       })

@@ -149,8 +149,15 @@ def _env_location_hint():
     return "Vercel Project Settings -> Environment Variables" if os.environ.get('VERCEL') else "backend/.env"
 
 def get_vision_api_key(req=None):
-    """Retrieve Gemini Vision API key strictly from GEMINI_API_KEY environment variable."""
-    return os.environ.get('GEMINI_API_KEY', '').strip()
+    """Retrieve Gemini Vision API key from GEMINI_API_KEY env var or optional session header fallback."""
+    env_key = os.environ.get('GEMINI_API_KEY', '').strip()
+    if env_key:
+        return env_key
+    if req is not None:
+        hdr_key = (req.headers.get('X-Gemini-Api-Key') or '').strip()
+        if hdr_key:
+            return hdr_key
+    return ''
 
 def get_google_maps_api_key():
     """Retrieve Google Maps Geocoding API Key from environment."""
@@ -2866,7 +2873,12 @@ def call_gemini_vision(image_bytes, mime_type, api_key, city_filter='', deadline
 app = Flask(__name__)
 
 # Configure Cross-Origin Resource Sharing (CORS)
-CORS(app, resources={r"/api/*": {"origins": "*"}}, methods=["GET", "POST", "DELETE", "OPTIONS"])
+CORS(
+    app,
+    resources={r"/api/*": {"origins": "*"}},
+    methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Gemini-Api-Key"]
+)
 
 @app.errorhandler(413)
 def request_entity_too_large(error):
@@ -2891,6 +2903,18 @@ def internal_error(error):
         "error": "INTERNAL_SERVER_ERROR",
         "message": "An unexpected error occurred on the backend server."
     }), 500
+
+@app.route('/api/config', methods=['GET'])
+def public_client_config():
+    """Return only public browser-side map keys (never expose server-only secrets)."""
+    maps_js_key = os.environ.get('VITE_GOOGLE_MAPS_API_KEY', '').strip()
+    places_js_key = (
+        os.environ.get('VITE_GOOGLE_PLACES_API_KEY', '').strip() or maps_js_key
+    )
+    return jsonify({
+        "google_maps_js_api_key": maps_js_key,
+        "google_places_js_api_key": places_js_key
+    }), 200
 
 @app.route('/api/health', methods=['GET'])
 def health_check():

@@ -1,4 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
+import L from 'leaflet'
+import 'leaflet/dist/leaflet.css'
 import {
   Navigation,
   MapPin,
@@ -10,12 +12,11 @@ import {
   RotateCcw,
   Globe2,
   Loader2,
-  AlertCircle,
   Clock,
   Star,
   Phone
 } from 'lucide-react'
-import { loadGoogleMapsSdk } from '../services/api'
+import { getPublicClientConfig, loadGoogleMapsSdk } from '../services/api'
 
 const INDIA_BOUNDS = {
   south: 6.5,
@@ -89,32 +90,116 @@ function escapeHtml(text) {
     .replace(/'/g, '&#39;')
 }
 
-function createMarkerIcon(gmaps, isDark = false, variant = 'target') {
+function getMarkerPalette(isDark = false, variant = 'target') {
   let fillColor = isDark ? '#A2B49A' : '#5F7758'
   if (variant === 'inspect') {
     fillColor = isDark ? '#E5A962' : '#D97706'
   }
+  return {
+    fillColor,
+    strokeColor: isDark ? '#1D1F1B' : '#FFFFFF'
+  }
+}
 
+function createGoogleMarkerIcon(gmaps, isDark = false, variant = 'target') {
+  const { fillColor, strokeColor } = getMarkerPalette(isDark, variant)
   return {
     path: gmaps.SymbolPath.CIRCLE,
     scale: variant === 'target' ? 11 : 9,
     fillColor,
     fillOpacity: 1,
-    strokeColor: isDark ? '#1D1F1B' : '#FFFFFF',
+    strokeColor,
     strokeWeight: 3
   }
 }
 
-export default function MapExplorer({ locationData, darkMode }) {
-  const mapContainerRef = useRef(null)
-  const mapInstanceRef = useRef(null)
-  const infoWindowRef = useRef(null)
-  const markerRef = useRef(null)
-  const inspectMarkerRef = useRef(null)
-  const circleRef = useRef(null)
+function createLeafletMarkerOptions(isDark = false, variant = 'target') {
+  const { fillColor, strokeColor } = getMarkerPalette(isDark, variant)
+  return {
+    radius: variant === 'target' ? 10 : 8,
+    fillColor,
+    fillOpacity: 1,
+    color: strokeColor,
+    weight: 3
+  }
+}
 
-  const [mapReady, setMapReady] = useState(false)
-  const [mapLoadError, setMapLoadError] = useState(null)
+function getLeafletTileConfig(mapStyle, isDark) {
+  if (mapStyle === 'satellite') {
+    return {
+      url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+      options: {
+        maxZoom: 19,
+        attribution: 'Tiles &copy; Esri'
+      }
+    }
+  }
+  if (isDark) {
+    return {
+      url: 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',
+      options: {
+        subdomains: 'abcd',
+        maxZoom: 20,
+        attribution: '&copy; OpenStreetMap &copy; CARTO'
+      }
+    }
+  }
+  return {
+    url: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
+    options: {
+      subdomains: 'abcd',
+      maxZoom: 20,
+      attribution: '&copy; OpenStreetMap &copy; CARTO'
+    }
+  }
+}
+
+function buildInspectPopupHtml(lat, lng) {
+  const mapsUrl = buildGoogleMapsSearchUrl(lat, lng)
+  return `
+    <div style="font-family: inherit; padding: 4px; color: #252722; min-width: 185px;">
+      <b style="font-size: 13px; display: block; margin-bottom: 2px;">Selected Coordinate</b>
+      <span style="font-size: 11px; color: #555; font-family: monospace; display: block;">${lat.toFixed(6)}°, ${lng.toFixed(6)}°</span>
+      <a href="${mapsUrl}" target="_blank" rel="noopener noreferrer" style="display: inline-block; margin-top: 6px; font-size: 11px; font-weight: 700; color: #3b5d3a; text-decoration: underline;">Open in Google Maps ↗</a>
+    </div>
+  `
+}
+
+function buildTargetPopupHtml(locationData, lat, lng, isGoogleValidated) {
+  const mapsUrl = escapeHtml(locationData?.googlePlaceDetails?.googleMapsUri || buildGoogleMapsSearchUrl(lat, lng))
+  const badgeText = locationData.verified
+    ? 'Verified EXIF GPS'
+    : (isGoogleValidated ? 'Google-Verified Match' : 'OSM Boundary Estimate (Unverified)')
+  const safeTitle = escapeHtml(locationData.locationName || 'Identified Location')
+  const safeRegion = escapeHtml(locationData.region || '')
+  return `
+    <div style="font-family: inherit; padding: 4px; color: #252722; max-width: 240px;">
+      <b style="font-size: 14px; display: block; margin-bottom: 3px;">${safeTitle}</b>
+      <span style="font-size: 10px; font-weight: 700; text-transform: uppercase; color: ${locationData.verified || isGoogleValidated ? '#15803d' : '#b45309'}; display: block; margin-bottom: 4px;">${badgeText}</span>
+      <span style="font-size: 11px; color: #555; font-family: monospace; display: block;">${lat.toFixed(6)}°, ${lng.toFixed(6)}°</span>
+      ${safeRegion ? `<div style="font-size: 11px; color: #444; margin-top: 3px;">${safeRegion}</div>` : ''}
+      <a href="${mapsUrl}" target="_blank" rel="noopener noreferrer" style="display: inline-block; margin-top: 6px; font-size: 11px; font-weight: 700; color: #3b5d3a; text-decoration: underline;">Open in Google Maps ↗</a>
+    </div>
+  `
+}
+
+export default function MapExplorer({ locationData, darkMode }) {
+  const googleContainerRef = useRef(null)
+  const leafletContainerRef = useRef(null)
+
+  const googleMapRef = useRef(null)
+  const googleInfoWindowRef = useRef(null)
+  const googleMarkerRef = useRef(null)
+  const googleInspectMarkerRef = useRef(null)
+  const googleCircleRef = useRef(null)
+
+  const leafletMapRef = useRef(null)
+  const leafletTileRef = useRef(null)
+  const leafletMarkerRef = useRef(null)
+  const leafletInspectMarkerRef = useRef(null)
+  const leafletCircleRef = useRef(null)
+
+  const [engineMode, setEngineMode] = useState('loading') // 'loading' | 'google' | 'leaflet'
   const [mapStyle, setMapStyle] = useState('roadmap') // 'roadmap' | 'satellite'
   const [copied, setCopied] = useState(false)
   const [inspectedCoords, setInspectedCoords] = useState(null)
@@ -159,7 +244,7 @@ export default function MapExplorer({ locationData, darkMode }) {
     return locationData.verified ? raw : Math.min(raw, isGoogleValidated ? 93 : 76)
   })()
 
-  // Ref synced with latest darkMode for map click listener
+  // Refs synced with latest props for map click listeners
   const darkModeRef = useRef(darkMode)
   useEffect(() => { darkModeRef.current = darkMode }, [darkMode])
 
@@ -174,27 +259,54 @@ export default function MapExplorer({ locationData, darkMode }) {
     window.open(buildGoogleMapsSearchUrl(lat, lng), '_blank', 'noopener,noreferrer')
   }
 
-  // Initialize Google Maps JS API Map
+  // Try Google Maps JS API first; fall back automatically to Leaflet if no key or auth fails
   useEffect(() => {
     let isCancelled = false
-    const googleMapsKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim()
 
-    window.gm_authFailure = () => {
-      window.__geolocateGoogleMapsAuthError = true
-      window.dispatchEvent(new CustomEvent('geolocate-gmaps-auth-failure'))
-      if (!isCancelled) {
-        setMapLoadError(
-          'Google Maps JavaScript API rejected VITE_GOOGLE_MAPS_API_KEY (check API enablement or HTTP referrer restrictions).'
-        )
-        setMapReady(false)
-      }
+    const cleanupGoogle = () => {
+      if (googleMarkerRef.current) googleMarkerRef.current.setMap(null)
+      if (googleInspectMarkerRef.current) googleInspectMarkerRef.current.setMap(null)
+      if (googleCircleRef.current) googleCircleRef.current.setMap(null)
+      googleMarkerRef.current = null
+      googleInspectMarkerRef.current = null
+      googleCircleRef.current = null
+      googleMapRef.current = null
+      googleInfoWindowRef.current = null
     }
 
-    loadGoogleMapsSdk(googleMapsKey)
-      .then((gmaps) => {
-        if (isCancelled || !mapContainerRef.current || mapInstanceRef.current) return
+    const fallbackToLeaflet = () => {
+      if (isCancelled) return
+      cleanupGoogle()
+      setEngineMode('leaflet')
+    }
 
-        const map = new gmaps.Map(mapContainerRef.current, {
+    const initMapEngine = async () => {
+      let googleMapsKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim()
+      if (!googleMapsKey) {
+        const pubCfg = await getPublicClientConfig()
+        googleMapsKey = String(pubCfg?.google_maps_js_api_key || '').trim()
+      }
+
+      if (isCancelled) return
+      if (!googleMapsKey || window.__geolocateGoogleMapsAuthError) {
+        fallbackToLeaflet()
+        return
+      }
+
+      window.gm_authFailure = () => {
+        window.__geolocateGoogleMapsAuthError = true
+        window.dispatchEvent(new CustomEvent('geolocate-gmaps-auth-failure'))
+        fallbackToLeaflet()
+      }
+
+      try {
+        const gmaps = await loadGoogleMapsSdk(googleMapsKey)
+        if (isCancelled || !googleContainerRef.current || googleMapRef.current || window.__geolocateGoogleMapsAuthError) {
+          if (window.__geolocateGoogleMapsAuthError) fallbackToLeaflet()
+          return
+        }
+
+        const map = new gmaps.Map(googleContainerRef.current, {
           center: hasResult ? { lat: parsedTargetLat, lng: parsedTargetLng } : INDIA_CENTER,
           zoom: hasResult ? 15 : 5,
           minZoom: 2,
@@ -211,7 +323,7 @@ export default function MapExplorer({ locationData, darkMode }) {
         }
 
         const infoWindow = new gmaps.InfoWindow()
-        infoWindowRef.current = infoWindow
+        googleInfoWindowRef.current = infoWindow
 
         map.addListener('click', (e) => {
           if (!e?.latLng) return
@@ -219,31 +331,21 @@ export default function MapExplorer({ locationData, darkMode }) {
           const clickedLng = e.latLng.lng()
           if (!isValidLatLng(clickedLat, clickedLng)) return
 
-          setInspectedCoords({
-            latitude: clickedLat,
-            longitude: clickedLng
-          })
+          setInspectedCoords({ latitude: clickedLat, longitude: clickedLng })
 
-          if (inspectMarkerRef.current) {
-            inspectMarkerRef.current.setMap(null)
+          if (googleInspectMarkerRef.current) {
+            googleInspectMarkerRef.current.setMap(null)
           }
 
           const inspectMarker = new gmaps.Marker({
             position: { lat: clickedLat, lng: clickedLng },
             map,
             title: 'Selected Coordinate — Click to open in Google Maps',
-            icon: createMarkerIcon(gmaps, darkModeRef.current, 'inspect')
+            icon: createGoogleMarkerIcon(gmaps, darkModeRef.current, 'inspect')
           })
 
-          const mapsUrl = buildGoogleMapsSearchUrl(clickedLat, clickedLng)
           const showInspectPopup = () => {
-            infoWindow.setContent(`
-              <div style="font-family: inherit; padding: 4px; color: #252722; min-width: 185px;">
-                <b style="font-size: 13px; display: block; margin-bottom: 2px;">Selected Coordinate</b>
-                <span style="font-size: 11px; color: #555; font-family: monospace; display: block;">${clickedLat.toFixed(6)}°, ${clickedLng.toFixed(6)}°</span>
-                <a href="${mapsUrl}" target="_blank" rel="noopener noreferrer" style="display: inline-block; margin-top: 6px; font-size: 11px; font-weight: 700; color: #3b5d3a; text-decoration: underline;">Open in Google Maps ↗</a>
-              </div>
-            `)
+            infoWindow.setContent(buildInspectPopupHtml(clickedLat, clickedLng))
             infoWindow.open({ anchor: inspectMarker, map })
           }
 
@@ -253,59 +355,129 @@ export default function MapExplorer({ locationData, darkMode }) {
             openLocationInGoogleMaps(clickedLat, clickedLng)
           })
 
-          inspectMarkerRef.current = inspectMarker
+          googleInspectMarkerRef.current = inspectMarker
         })
 
-        mapInstanceRef.current = map
-        setMapLoadError(null)
-        setMapReady(true)
-      })
-      .catch((err) => {
-        if (!isCancelled) {
-          setMapLoadError(err?.message || 'Unable to load Google Maps JavaScript API.')
-          setMapReady(false)
-        }
-      })
+        googleMapRef.current = map
+        setEngineMode('google')
+      } catch {
+        fallbackToLeaflet()
+      }
+    }
+
+    initMapEngine()
 
     return () => {
       isCancelled = true
-      if (markerRef.current) markerRef.current.setMap(null)
-      if (inspectMarkerRef.current) inspectMarkerRef.current.setMap(null)
-      if (circleRef.current) circleRef.current.setMap(null)
-      mapInstanceRef.current = null
-      infoWindowRef.current = null
+      cleanupGoogle()
     }
   }, [])
 
-  // Sync mapTypeId and theme styles when mapStyle or darkMode changes
+  // Initialize Leaflet fallback when engineMode switches to 'leaflet'
   useEffect(() => {
-    const map = mapInstanceRef.current
-    if (!map || !mapReady) return
-    map.setMapTypeId(mapStyle === 'satellite' ? 'hybrid' : 'roadmap')
-    map.setOptions({
-      styles: darkMode && mapStyle === 'roadmap' ? DARK_MAP_STYLES : []
+    if (engineMode !== 'leaflet' || !leafletContainerRef.current || leafletMapRef.current) return
+
+    const map = L.map(leafletContainerRef.current, {
+      center: hasResult ? [parsedTargetLat, parsedTargetLng] : [INDIA_CENTER.lat, INDIA_CENTER.lng],
+      zoom: hasResult ? 15 : 5,
+      minZoom: 2,
+      maxZoom: 20,
+      zoomControl: false
     })
-  }, [mapStyle, darkMode, mapReady])
+
+    if (!hasResult) {
+      map.fitBounds([
+        [INDIA_BOUNDS.south, INDIA_BOUNDS.west],
+        [INDIA_BOUNDS.north, INDIA_BOUNDS.east]
+      ])
+    }
+
+    const tileCfg = getLeafletTileConfig(mapStyle, darkModeRef.current)
+    leafletTileRef.current = L.tileLayer(tileCfg.url, tileCfg.options).addTo(map)
+
+    map.on('click', (e) => {
+      const clickedLat = e?.latlng?.lat
+      const clickedLng = e?.latlng?.lng
+      if (!isValidLatLng(clickedLat, clickedLng)) return
+
+      setInspectedCoords({ latitude: clickedLat, longitude: clickedLng })
+
+      if (leafletInspectMarkerRef.current) {
+        leafletInspectMarkerRef.current.remove()
+      }
+
+      const inspectMarker = L.circleMarker(
+        [clickedLat, clickedLng],
+        createLeafletMarkerOptions(darkModeRef.current, 'inspect')
+      ).addTo(map)
+
+      inspectMarker.bindPopup(buildInspectPopupHtml(clickedLat, clickedLng)).openPopup()
+      leafletInspectMarkerRef.current = inspectMarker
+    })
+
+    leafletMapRef.current = map
+    setTimeout(() => map.invalidateSize(), 60)
+
+    return () => {
+      if (leafletMarkerRef.current) leafletMarkerRef.current.remove()
+      if (leafletInspectMarkerRef.current) leafletInspectMarkerRef.current.remove()
+      if (leafletCircleRef.current) leafletCircleRef.current.remove()
+      leafletMarkerRef.current = null
+      leafletInspectMarkerRef.current = null
+      leafletCircleRef.current = null
+      leafletTileRef.current = null
+      map.remove()
+      leafletMapRef.current = null
+    }
+  }, [engineMode])
+
+  // Sync layer style & dark mode for Google Maps or Leaflet
+  useEffect(() => {
+    if (engineMode === 'google' && googleMapRef.current) {
+      googleMapRef.current.setMapTypeId(mapStyle === 'satellite' ? 'hybrid' : 'roadmap')
+      googleMapRef.current.setOptions({
+        styles: darkMode && mapStyle === 'roadmap' ? DARK_MAP_STYLES : []
+      })
+    } else if (engineMode === 'leaflet' && leafletMapRef.current) {
+      if (leafletTileRef.current) {
+        leafletTileRef.current.remove()
+      }
+      const tileCfg = getLeafletTileConfig(mapStyle, darkMode)
+      leafletTileRef.current = L.tileLayer(tileCfg.url, tileCfg.options).addTo(leafletMapRef.current)
+    }
+  }, [mapStyle, darkMode, engineMode])
 
   // Update Target Marker, Accuracy Circle & Pan when locationData changes
   useEffect(() => {
-    const map = mapInstanceRef.current
-    const gmaps = window.google?.maps
-    if (!map || !gmaps || !mapReady) return
-
+    if (engineMode === 'loading') return
     setInspectedCoords(null)
 
-    if (hasResult) {
+    const radiusMeters = hasResult
+      ? (locationData.verified ? 200 : (isGoogleValidated ? 350 : (isCityFallback ? 1500 : 600)))
+      : 0
+
+    if (engineMode === 'google') {
+      const map = googleMapRef.current
+      const gmaps = window.google?.maps
+      if (!map || !gmaps) return
+
+      if (googleInspectMarkerRef.current) {
+        googleInspectMarkerRef.current.setMap(null)
+        googleInspectMarkerRef.current = null
+      }
+      if (googleMarkerRef.current) {
+        googleMarkerRef.current.setMap(null)
+        googleMarkerRef.current = null
+      }
+      if (googleCircleRef.current) {
+        googleCircleRef.current.setMap(null)
+        googleCircleRef.current = null
+      }
+
+      if (!hasResult) return
+
       const lat = parsedTargetLat
       const lng = parsedTargetLng
-
-      if (inspectMarkerRef.current) {
-        inspectMarkerRef.current.setMap(null)
-        inspectMarkerRef.current = null
-      }
-      if (markerRef.current) markerRef.current.setMap(null)
-      if (circleRef.current) circleRef.current.setMap(null)
-
       map.panTo({ lat, lng })
       map.setZoom(15)
 
@@ -313,29 +485,14 @@ export default function MapExplorer({ locationData, darkMode }) {
         position: { lat, lng },
         map,
         title: `${locationData.locationName || 'Identified Location'} — Click to open in Google Maps`,
-        icon: createMarkerIcon(gmaps, darkMode, 'target'),
+        icon: createGoogleMarkerIcon(gmaps, darkModeRef.current, 'target'),
         zIndex: 15
       })
 
-      const mapsUrl = escapeHtml(locationData?.googlePlaceDetails?.googleMapsUri || buildGoogleMapsSearchUrl(lat, lng))
-      const badgeText = locationData.verified
-        ? 'Verified EXIF GPS'
-        : (isGoogleValidated ? 'Google-Verified Match' : 'OSM Boundary Estimate (Unverified)')
-      const safeTitle = escapeHtml(locationData.locationName || 'Identified Location')
-      const safeRegion = escapeHtml(locationData.region || '')
-
       const openTargetPopup = () => {
-        if (!infoWindowRef.current) return
-        infoWindowRef.current.setContent(`
-          <div style="font-family: inherit; padding: 4px; color: #252722; max-width: 240px;">
-            <b style="font-size: 14px; display: block; margin-bottom: 3px;">${safeTitle}</b>
-            <span style="font-size: 10px; font-weight: 700; text-transform: uppercase; color: ${locationData.verified || isGoogleValidated ? '#15803d' : '#b45309'}; display: block; margin-bottom: 4px;">${badgeText}</span>
-            <span style="font-size: 11px; color: #555; font-family: monospace; display: block;">${lat.toFixed(6)}°, ${lng.toFixed(6)}°</span>
-            ${safeRegion ? `<div style="font-size: 11px; color: #444; margin-top: 3px;">${safeRegion}</div>` : ''}
-            <a href="${mapsUrl}" target="_blank" rel="noopener noreferrer" style="display: inline-block; margin-top: 6px; font-size: 11px; font-weight: 700; color: #3b5d3a; text-decoration: underline;">Open in Google Maps ↗</a>
-          </div>
-        `)
-        infoWindowRef.current.open({ anchor: marker, map })
+        if (!googleInfoWindowRef.current) return
+        googleInfoWindowRef.current.setContent(buildTargetPopupHtml(locationData, lat, lng, isGoogleValidated))
+        googleInfoWindowRef.current.open({ anchor: marker, map })
       }
 
       openTargetPopup()
@@ -344,10 +501,11 @@ export default function MapExplorer({ locationData, darkMode }) {
         openLocationInGoogleMaps(lat, lng)
       })
 
-      const circle = new gmaps.Circle({
+      googleMarkerRef.current = marker
+      googleCircleRef.current = new gmaps.Circle({
         map,
         center: { lat, lng },
-        radius: locationData.verified ? 200 : (isGoogleValidated ? 350 : (isCityFallback ? 1500 : 600)),
+        radius: radiusMeters,
         strokeColor: darkModeRef.current ? '#A2B49A' : '#5F7758',
         strokeOpacity: 0.7,
         strokeWeight: 1.5,
@@ -355,34 +513,73 @@ export default function MapExplorer({ locationData, darkMode }) {
         fillOpacity: 0.14,
         clickable: false
       })
+    } else if (engineMode === 'leaflet') {
+      const map = leafletMapRef.current
+      if (!map) return
 
-      markerRef.current = marker
-      circleRef.current = circle
-    } else {
-      if (markerRef.current) {
-        markerRef.current.setMap(null)
-        markerRef.current = null
+      if (leafletInspectMarkerRef.current) {
+        leafletInspectMarkerRef.current.remove()
+        leafletInspectMarkerRef.current = null
       }
-      if (circleRef.current) {
-        circleRef.current.setMap(null)
-        circleRef.current = null
+      if (leafletMarkerRef.current) {
+        leafletMarkerRef.current.remove()
+        leafletMarkerRef.current = null
       }
+      if (leafletCircleRef.current) {
+        leafletCircleRef.current.remove()
+        leafletCircleRef.current = null
+      }
+
+      if (!hasResult) return
+
+      const lat = parsedTargetLat
+      const lng = parsedTargetLng
+      map.setView([lat, lng], 15, { animate: true })
+
+      const circle = L.circle([lat, lng], {
+        radius: radiusMeters,
+        color: darkModeRef.current ? '#A2B49A' : '#5F7758',
+        opacity: 0.7,
+        weight: 1.5,
+        fillColor: darkModeRef.current ? '#A2B49A' : '#82947C',
+        fillOpacity: 0.14
+      }).addTo(map)
+
+      const marker = L.circleMarker(
+        [lat, lng],
+        createLeafletMarkerOptions(darkModeRef.current, 'target')
+      ).addTo(map)
+
+      marker.bindPopup(buildTargetPopupHtml(locationData, lat, lng, isGoogleValidated)).openPopup()
+      leafletMarkerRef.current = marker
+      leafletCircleRef.current = circle
     }
-  }, [locationData, hasResult, parsedTargetLat, parsedTargetLng, isCityFallback, isGoogleValidated, mapReady])
+  }, [locationData, hasResult, parsedTargetLat, parsedTargetLng, isCityFallback, isGoogleValidated, engineMode])
 
-  // Refresh marker/circle theme styling on darkMode change without clearing zoom
+  // Refresh marker/circle theme styling on darkMode change without resetting zoom
   useEffect(() => {
-    const gmaps = window.google?.maps
-    if (!gmaps || !mapReady) return
-    if (markerRef.current) markerRef.current.setIcon(createMarkerIcon(gmaps, darkMode, 'target'))
-    if (inspectMarkerRef.current) inspectMarkerRef.current.setIcon(createMarkerIcon(gmaps, darkMode, 'inspect'))
-    if (circleRef.current) {
-      circleRef.current.setOptions({
-        strokeColor: darkMode ? '#A2B49A' : '#5F7758',
-        fillColor: darkMode ? '#A2B49A' : '#82947C'
-      })
+    if (engineMode === 'google') {
+      const gmaps = window.google?.maps
+      if (!gmaps) return
+      if (googleMarkerRef.current) googleMarkerRef.current.setIcon(createGoogleMarkerIcon(gmaps, darkMode, 'target'))
+      if (googleInspectMarkerRef.current) googleInspectMarkerRef.current.setIcon(createGoogleMarkerIcon(gmaps, darkMode, 'inspect'))
+      if (googleCircleRef.current) {
+        googleCircleRef.current.setOptions({
+          strokeColor: darkMode ? '#A2B49A' : '#5F7758',
+          fillColor: darkMode ? '#A2B49A' : '#82947C'
+        })
+      }
+    } else if (engineMode === 'leaflet') {
+      if (leafletMarkerRef.current) leafletMarkerRef.current.setStyle(createLeafletMarkerOptions(darkMode, 'target'))
+      if (leafletInspectMarkerRef.current) leafletInspectMarkerRef.current.setStyle(createLeafletMarkerOptions(darkMode, 'inspect'))
+      if (leafletCircleRef.current) {
+        leafletCircleRef.current.setStyle({
+          color: darkMode ? '#A2B49A' : '#5F7758',
+          fillColor: darkMode ? '#A2B49A' : '#82947C'
+        })
+      }
     }
-  }, [darkMode, mapReady])
+  }, [darkMode, engineMode])
 
   const handleCopyCoords = () => {
     const text = `${activeLat.toFixed(6)}, ${activeLng.toFixed(6)}`
@@ -391,21 +588,46 @@ export default function MapExplorer({ locationData, darkMode }) {
     setTimeout(() => setCopied(false), 2200)
   }
 
-  const handleRecenter = () => {
-    const map = mapInstanceRef.current
-    const gmaps = window.google?.maps
-    if (!map || !gmaps) return
-
-    if (hasResult) {
-      map.panTo({ lat: parsedTargetLat, lng: parsedTargetLng })
-      map.setZoom(15)
-    } else if (hasInspected) {
-      map.panTo({ lat: Number(inspectedCoords.latitude), lng: Number(inspectedCoords.longitude) })
-      map.setZoom(13)
-    } else {
-      map.fitBounds(INDIA_BOUNDS)
+  const handleZoomDelta = (delta) => {
+    if (engineMode === 'google' && googleMapRef.current) {
+      const cur = googleMapRef.current.getZoom() || 5
+      googleMapRef.current.setZoom(Math.min(20, Math.max(2, cur + delta)))
+    } else if (engineMode === 'leaflet' && leafletMapRef.current) {
+      const cur = leafletMapRef.current.getZoom() || 5
+      leafletMapRef.current.setZoom(Math.min(20, Math.max(2, cur + delta)))
     }
   }
+
+  const handleRecenter = () => {
+    if (engineMode === 'google' && googleMapRef.current) {
+      const map = googleMapRef.current
+      if (hasResult) {
+        map.panTo({ lat: parsedTargetLat, lng: parsedTargetLng })
+        map.setZoom(15)
+      } else if (hasInspected) {
+        map.panTo({ lat: Number(inspectedCoords.latitude), lng: Number(inspectedCoords.longitude) })
+        map.setZoom(13)
+      } else {
+        map.fitBounds(INDIA_BOUNDS)
+      }
+    } else if (engineMode === 'leaflet' && leafletMapRef.current) {
+      const map = leafletMapRef.current
+      if (hasResult) {
+        map.setView([parsedTargetLat, parsedTargetLng], 15, { animate: true })
+      } else if (hasInspected) {
+        map.setView([Number(inspectedCoords.latitude), Number(inspectedCoords.longitude)], 13, { animate: true })
+      } else {
+        map.fitBounds([
+          [INDIA_BOUNDS.south, INDIA_BOUNDS.west],
+          [INDIA_BOUNDS.north, INDIA_BOUNDS.east]
+        ])
+      }
+    }
+  }
+
+  const engineLabel = engineMode === 'google' ? 'Google Maps' : 'Interactive Map'
+  const engineBadge = engineMode === 'google' ? 'GOOGLE MAPS ENGINE' : 'LEAFLET GIS ENGINE'
+  const mapReady = engineMode === 'google' || engineMode === 'leaflet'
 
   return (
     <section id="map-explorer" className="py-16 md:py-24 bg-cream/30 dark:bg-dark-graphite/30 border-t border-softgrey/60 dark:border-dark-border relative">
@@ -415,17 +637,17 @@ export default function MapExplorer({ locationData, darkMode }) {
         <div className="flex flex-col md:flex-row md:items-end justify-between mb-8 gap-4">
           <div className="space-y-2">
             <div className="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-cream dark:bg-dark-graphite border border-softgrey dark:border-dark-border text-xs font-mono text-charcoal/70 dark:text-dark-warmwhite/70">
-              <span>GOOGLE MAPS ENGINE</span>
+              <span>{engineBadge}</span>
             </div>
             <h2 className="text-3xl sm:text-4xl font-extrabold text-charcoal dark:text-dark-warmwhite tracking-tight">
               Interactive Map Explorer
             </h2>
             <p className="text-sm sm:text-base text-charcoal/70 dark:text-dark-warmwhite/70">
-              Visualize identified locations on Google Maps and click the pin to verify coordinates in Google Maps.
+              Visualize identified locations on the interactive map and click any pin to open coordinates in Google Maps.
             </p>
           </div>
 
-          {/* Map Layer Mode Selector: Google Maps vs Satellite Imagery */}
+          {/* Map Layer Mode Selector: Street / Google Maps vs Satellite Imagery */}
           <div className="flex items-center gap-1.5 p-1 rounded-xl bg-white dark:bg-dark-graphite border border-softgrey dark:border-dark-border shadow-warm-sm self-start">
             <button
               type="button"
@@ -436,7 +658,7 @@ export default function MapExplorer({ locationData, darkMode }) {
                 }`}
             >
               <Globe2 className="w-3.5 h-3.5" />
-              <span>Google Maps</span>
+              <span>{engineMode === 'google' ? 'Google Maps' : 'Terrain Map'}</span>
             </button>
             <button
               type="button"
@@ -460,33 +682,26 @@ export default function MapExplorer({ locationData, darkMode }) {
 
             {/* Google Maps DOM Element */}
             <div
-              ref={mapContainerRef}
-              className="w-full h-full min-h-[480px] lg:min-h-[580px]"
+              ref={googleContainerRef}
+              className={engineMode === 'google' ? 'w-full h-full min-h-[480px] lg:min-h-[580px]' : 'hidden'}
               style={{ zIndex: 1 }}
             />
 
-            {/* Loading / Error State Overlay for Google Maps JS API */}
+            {/* Leaflet Fallback DOM Element */}
+            <div
+              ref={leafletContainerRef}
+              className={engineMode === 'leaflet' ? 'w-full h-full min-h-[480px] lg:min-h-[580px]' : 'hidden'}
+              style={{ zIndex: 1 }}
+            />
+
+            {/* Loading Overlay */}
             {!mapReady && (
               <div className="absolute inset-0 z-10 flex items-center justify-center p-6 bg-cream/90 dark:bg-dark-charcoal/90 backdrop-blur-xs">
                 <div className="max-w-md text-center space-y-2 p-5 rounded-2xl bg-white dark:bg-dark-graphite border border-softgrey dark:border-dark-border shadow-warm-md">
-                  {mapLoadError ? (
-                    <>
-                      <AlertCircle className="w-6 h-6 text-red-500 mx-auto" />
-                      <h4 className="text-sm font-bold text-charcoal dark:text-dark-warmwhite">
-                        Google Maps Could Not Initialize
-                      </h4>
-                      <p className="text-xs text-charcoal/70 dark:text-dark-warmwhite/70 leading-relaxed">
-                        {mapLoadError}
-                      </p>
-                    </>
-                  ) : (
-                    <>
-                      <Loader2 className="w-6 h-6 text-sage animate-spin mx-auto" />
-                      <p className="text-xs font-mono text-charcoal/70 dark:text-dark-warmwhite/70">
-                        Loading Google Maps JavaScript API...
-                      </p>
-                    </>
-                  )}
+                  <Loader2 className="w-6 h-6 text-sage animate-spin mx-auto" />
+                  <p className="text-xs font-mono text-charcoal/70 dark:text-dark-warmwhite/70">
+                    Initializing Interactive Map Explorer...
+                  </p>
                 </div>
               </div>
             )}
@@ -495,10 +710,7 @@ export default function MapExplorer({ locationData, darkMode }) {
             <div className="absolute top-4 right-4 z-20 flex flex-col gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  const map = mapInstanceRef.current
-                  if (map) map.setZoom((map.getZoom() || 5) + 1)
-                }}
+                onClick={() => handleZoomDelta(1)}
                 className="w-9 h-9 rounded-xl bg-white/95 dark:bg-dark-graphite/95 text-charcoal dark:text-dark-warmwhite border border-softgrey dark:border-dark-border shadow-warm-sm flex items-center justify-center font-bold text-lg hover:bg-cream transition-colors"
                 title="Zoom In"
               >
@@ -506,10 +718,7 @@ export default function MapExplorer({ locationData, darkMode }) {
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  const map = mapInstanceRef.current
-                  if (map) map.setZoom(Math.max((map.getZoom() || 5) - 1, 2))
-                }}
+                onClick={() => handleZoomDelta(-1)}
                 className="w-9 h-9 rounded-xl bg-white/95 dark:bg-dark-graphite/95 text-charcoal dark:text-dark-warmwhite border border-softgrey dark:border-dark-border shadow-warm-sm flex items-center justify-center font-bold text-lg hover:bg-cream transition-colors"
                 title="Zoom Out"
               >
@@ -539,7 +748,7 @@ export default function MapExplorer({ locationData, darkMode }) {
               <div className="absolute top-4 left-4 z-20 max-w-xs p-3.5 rounded-2xl bg-white/95 dark:bg-dark-charcoal/95 backdrop-blur-md border border-softgrey dark:border-dark-border shadow-warm-md">
                 <div className="flex items-center gap-2 text-xs font-bold font-mono text-charcoal dark:text-dark-warmwhite uppercase mb-1">
                   <MapPin className="w-3.5 h-3.5 text-sage" />
-                  <span>Google Maps Ready</span>
+                  <span>{engineLabel} Ready</span>
                 </div>
                 <p className="text-[11px] text-charcoal/70 dark:text-dark-warmwhite/70">
                   Upload an image in the module above or click anywhere on the map to inspect coordinates.
@@ -574,12 +783,12 @@ export default function MapExplorer({ locationData, darkMode }) {
                 <h3 className="text-xl sm:text-2xl font-extrabold text-charcoal dark:text-dark-warmwhite">
                   {hasResult
                     ? locationData.locationName
-                    : (hasInspected ? 'Selected Map Coordinate' : 'Target Unspecified (Google Maps)')}
+                    : (hasInspected ? 'Selected Map Coordinate' : `Target Unspecified (${engineLabel})`)}
                 </h3>
                 <p className="text-xs text-charcoal/65 dark:text-dark-warmwhite/65">
                   {hasResult
                     ? (locationData.formattedAddress || locationData.region)
-                    : (hasInspected ? 'User-selected point on Google Maps' : 'Click anywhere on the map or analyze an image above to pinpoint location.')}
+                    : (hasInspected ? `User-selected point on ${engineLabel}` : 'Click anywhere on the map or analyze an image above to pinpoint location.')}
                 </p>
 
                 {hasResult && locationData.googlePlaceDetails && (
