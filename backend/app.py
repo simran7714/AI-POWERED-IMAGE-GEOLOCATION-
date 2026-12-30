@@ -24,17 +24,18 @@ from flask import Flask, request, jsonify, make_response
 from flask_cors import CORS
 
 # Prefer IPv4 first on Windows networks where broken IPv6 routes cause 10-15s TLS timeouts
-_ORIG_GETADDRINFO = socket.getaddrinfo
-def _prefer_ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
-    if family in (0, socket.AF_UNSPEC):
-        try:
-            res = _ORIG_GETADDRINFO(host, port, socket.AF_INET, type, proto, flags)
-            if res:
-                return res
-        except socket.gaierror:
-            pass
-    return _ORIG_GETADDRINFO(host, port, family, type, proto, flags)
-socket.getaddrinfo = _prefer_ipv4_getaddrinfo
+if sys.platform.startswith('win'):
+    _ORIG_GETADDRINFO = socket.getaddrinfo
+    def _prefer_ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        if family in (0, socket.AF_UNSPEC):
+            try:
+                res = _ORIG_GETADDRINFO(host, port, socket.AF_INET, type, proto, flags)
+                if res:
+                    return res
+            except socket.gaierror:
+                pass
+        return _ORIG_GETADDRINFO(host, port, family, type, proto, flags)
+    socket.getaddrinfo = _prefer_ipv4_getaddrinfo
 
 try:
     import requests as _requests
@@ -143,6 +144,10 @@ def load_env_file():
 
 load_env_file()
 
+def _env_location_hint():
+    """Return environment configuration location suitable for local or Vercel runtime."""
+    return "Vercel Project Settings -> Environment Variables" if os.environ.get('VERCEL') else "backend/.env"
+
 def get_vision_api_key(req=None):
     """Retrieve Gemini Vision API key strictly from GEMINI_API_KEY environment variable."""
     return os.environ.get('GEMINI_API_KEY', '').strip()
@@ -179,7 +184,7 @@ def _supabase_request(path, method='GET', body=None, extra_headers=None):
     """Execute an authenticated REST request against Supabase PostgREST."""
     base_url, secret_key = get_supabase_config()
     if not base_url or not secret_key:
-        return None, 503, "Supabase is not configured on backend (.env)."
+        return None, 503, f"Supabase is not configured in {_env_location_hint()}."
 
     target_url = f"{base_url}/rest/v1/{path.lstrip('/')}"
     headers = {
@@ -434,7 +439,7 @@ def compute_google_route(origin, destination, travel_mode='DRIVE'):
         return {
             "success": False,
             "error": "MISSING_ROUTES_API_KEY",
-            "message": "GOOGLE_ROUTES_API_KEY is not configured in backend/.env."
+            "message": f"GOOGLE_ROUTES_API_KEY is not configured in {_env_location_hint()}."
         }, 503
 
     url = "https://routes.googleapis.com/directions/v2:computeRoutes"
@@ -3143,7 +3148,7 @@ def analyze_image():
         return jsonify({
             "success": False,
             "error": "MISSING_VISION_API_KEY",
-            "message": f"{exif_message} Vision AI geolocation requires GEMINI_API_KEY to be configured in backend/.env.",
+            "message": f"{exif_message} Vision AI geolocation requires GEMINI_API_KEY to be configured in {_env_location_hint()}.",
             "requires_key": True,
             "exif_status": exif_status,
             "exif_message": exif_message

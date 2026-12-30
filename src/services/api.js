@@ -3,23 +3,44 @@ import exifr from 'exifr'
 const DEFAULT_API_URL = 'http://localhost:5000/api/analyze'
 const STORAGE_KEY_API_URL = 'geolocate_api_url'
 
+function isLocalBrowserHost() {
+  if (typeof window === 'undefined') return true
+  const h = String(window.location?.hostname || '').toLowerCase()
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]'
+}
+
 export function getBackendUrl() {
-  return localStorage.getItem(STORAGE_KEY_API_URL) || DEFAULT_API_URL
+  const saved = (typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY_API_URL) : '') || ''
+  if (saved.trim()) return saved.trim()
+  return isLocalBrowserHost() ? DEFAULT_API_URL : '/api/analyze'
 }
 
 export function setBackendUrl(url) {
   localStorage.setItem(STORAGE_KEY_API_URL, url)
 }
 
+export function getBackendApiCandidates(apiPath) {
+  const cleanPath = apiPath.startsWith('/') ? apiPath : `/${apiPath}`
+  const saved = (typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY_API_URL) : '') || ''
+  const customBase = saved.trim().replace(/\/api\/analyze\/?$/, '').replace(/\/+$/, '')
+  const candidates = [cleanPath]
+  if (customBase) {
+    candidates.push(`${customBase}${cleanPath}`)
+  }
+  if (isLocalBrowserHost()) {
+    candidates.push(`http://127.0.0.1:5000${cleanPath}`, `http://localhost:5000${cleanPath}`)
+  }
+  return [...new Set(candidates)]
+}
+
 /**
  * Checks if the backend API server is reachable and inspects configured providers
  */
 export async function checkBackendHealth(customUrl) {
-  const url = customUrl || getBackendUrl()
-  const baseUrl = url.replace(/\/api\/analyze\/?$/, '')
-  const primaryEndpoint = `${baseUrl}/api/health`
-  const candidateEndpoints = [primaryEndpoint, '/api/health', 'http://127.0.0.1:5000/api/health', 'http://localhost:5000/api/health']
-  const uniqueEndpoints = [...new Set(candidateEndpoints)]
+  const defaultCandidates = getBackendApiCandidates('/api/health')
+  const customBase = customUrl ? String(customUrl).trim().replace(/\/api\/analyze\/?$/, '').replace(/\/+$/, '') : ''
+  const primaryEndpoint = customBase ? `${customBase}/api/health` : defaultCandidates[0]
+  const uniqueEndpoints = [...new Set(customBase ? [primaryEndpoint, ...defaultCandidates] : defaultCandidates)]
 
   for (const endpoint of uniqueEndpoints) {
     try {
@@ -1630,6 +1651,59 @@ function buildGoogleVerifiedReport(browserVerified, responseData, file, clientEx
   }
 }
 
+async function compressImageForUpload(file, maxBytes = 3.5 * 1024 * 1024) {
+  if (!file || file.size <= maxBytes || typeof document === 'undefined') return file
+  const loadImg = () =>
+    new Promise((resolve, reject) => {
+      const objUrl = URL.createObjectURL(file)
+      const img = new Image()
+      img.onload = () => {
+        URL.revokeObjectURL(objUrl)
+        resolve(img)
+      }
+      img.onerror = (err) => {
+        URL.revokeObjectURL(objUrl)
+        reject(err)
+      }
+      img.src = objUrl
+    })
+  try {
+    const img = await loadImg()
+    const attempts = [
+      { maxDim: 1920, quality: 0.86 },
+      { maxDim: 1440, quality: 0.78 },
+      { maxDim: 1080, quality: 0.68 }
+    ]
+    for (const { maxDim, quality } of attempts) {
+      let width = img.naturalWidth || img.width
+      let height = img.naturalHeight || img.height
+      if (width > maxDim || height > maxDim) {
+        if (width >= height) {
+          height = Math.max(1, Math.round((height * maxDim) / width))
+          width = maxDim
+        } else {
+          width = Math.max(1, Math.round((width * maxDim) / height))
+          height = maxDim
+        }
+      }
+      const canvas = document.createElement('canvas')
+      canvas.width = Math.max(1, width)
+      canvas.height = Math.max(1, height)
+      const ctx = canvas.getContext('2d')
+      if (!ctx) break
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+      const blob = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', quality))
+      if (blob && blob.size <= maxBytes) {
+        const baseName = String(file.name || 'image').replace(/\.[^.]+$/, '')
+        return new File([blob], `${baseName}.jpg`, { type: 'image/jpeg' })
+      }
+    }
+  } catch (err) {
+    console.warn('Client upload resize skipped:', err)
+  }
+  return file
+}
+
 /**
  * Main analysis function:
  * Sends the uploaded image directly to the Flask API endpoint (`POST /api/analyze`).
@@ -1651,21 +1725,28 @@ export async function analyzeImageLocation(file, onStageUpdate, options = {}) {
 
   // Stage 3: Transmitting to Flask API
   const primaryUrl = getBackendUrl()
-  const candidateUrls = ['/api/analyze', primaryUrl, 'http://127.0.0.1:5000/api/analyze', 'http://localhost:5000/api/analyze']
-  const uniqueUrls = [...new Set(candidateUrls)]
+  const uniqueUrls = getBackendApiCandidates('/api/analyze')
   onStageUpdate?.({
     stage: 3,
     label: 'Detecting Visual Clues',
     detail: cityFilter ? `Searching visual clues inside ${cityFilter}...` : 'Submitting image to Flask geolocation backend...'
   })
 
+  // Serverless deployments (e.g. Vercel) enforce a 4.5 MB request body limit;
+  // downscale large non-GPS images client-side while preserving original file when EXIF GPS is present.
+  const uploadPayloadFile =
+    !isLocalBrowserHost() && !clientExif?.hasGps && file.size > 3.5 * 1024 * 1024
+      ? await compressImageForUpload(file, 3.5 * 1024 * 1024)
+      : file
+
   const formData = new FormData()
-  formData.append('image', file, file.name)
+  formData.append('image', uploadPayloadFile, uploadPayloadFile.name || file.name)
   if (cityFilter) {
     formData.append('city', cityFilter)
   }
 
   let response = null
+  let fallback404Response = null
   let lastError = null
 
   onStageUpdate?.({ stage: 4, label: 'Matching Geographical Signatures', detail: 'Running neural feature detection & WGS-84 sensor extraction...' })
@@ -1675,7 +1756,8 @@ export async function analyzeImageLocation(file, onStageUpdate, options = {}) {
     return { success: false, error: 'ABORTED', aborted: true }
   }
 
-  for (const targetUrl of uniqueUrls) {
+  for (let idx = 0; idx < uniqueUrls.length; idx++) {
+    const targetUrl = uniqueUrls[idx]
     const remainingMs = overallDeadline - Date.now()
     if (remainingMs <= 3000) break
     const controller = new AbortController()
@@ -1685,15 +1767,18 @@ export async function analyzeImageLocation(file, onStageUpdate, options = {}) {
     }
     const timeoutId = setTimeout(() => controller.abort(), Math.min(42000, remainingMs))
     try {
-      response = await fetch(targetUrl, {
+      const candidateResp = await fetch(targetUrl, {
         method: 'POST',
         body: formData,
         signal: controller.signal
       })
 
-      if (response) {
-        break
+      if (candidateResp.status === 404 && idx < uniqueUrls.length - 1) {
+        fallback404Response = candidateResp
+        continue
       }
+      response = candidateResp
+      break
     } catch (err) {
       lastError = err
       if (err?.name === 'AbortError' || extSignal?.aborted) {
@@ -1705,6 +1790,14 @@ export async function analyzeImageLocation(file, onStageUpdate, options = {}) {
         extSignal.removeEventListener('abort', onExtAbort)
       }
     }
+  }
+
+  if (!response && fallback404Response) {
+    response = fallback404Response
+  }
+
+  if (response && response.status === 413 && clientExif?.hasGps) {
+    response = null
   }
 
   if (extSignal?.aborted) {
@@ -1752,6 +1845,14 @@ export async function analyzeImageLocation(file, onStageUpdate, options = {}) {
           'OUTSIDE_INDIA_NOT_SUPPORTED'
         ])
         const isNoMatch = noMatchErrorCodes.has(responseData.error)
+        const fallbackHttpMessage =
+          response.status === 413
+            ? 'Uploaded image exceeds the server upload limit (4.5 MB). Please try a smaller image.'
+            : response.status === 504
+              ? 'Backend analysis timed out. Please try again.'
+              : response.status === 404
+                ? 'Backend API endpoint (/api/analyze) was not found (HTTP 404).'
+                : `Backend server returned HTTP ${response.status}`
         return {
           success: false,
           status: responseData.status || 'uncertain',
@@ -1759,7 +1860,7 @@ export async function analyzeImageLocation(file, onStageUpdate, options = {}) {
           isNoMatch,
           message: isNoMatch
             ? 'No reliable match found within the selected area.'
-            : (responseData.message || `Backend server returned HTTP ${response.status}`),
+            : (responseData.message || fallbackHttpMessage),
           requires_key: Boolean(responseData.requires_key),
           locationName: '',
           landmark: '',
@@ -2115,7 +2216,9 @@ export async function analyzeImageLocation(file, onStageUpdate, options = {}) {
       error: isTimeout ? 'ANALYSIS_TIMEOUT' : 'BACKEND_UNREACHABLE',
       message: isTimeout
         ? 'Vision AI analysis took longer than expected and timed out. Please try again.'
-        : `Could not reach the Flask backend at ${primaryUrl}. Please ensure 'python backend/app.py' is running.`,
+        : isLocalBrowserHost()
+          ? `Could not reach the Flask backend at ${primaryUrl}. Please ensure 'python backend/app.py' is running.`
+          : `Could not reach the backend API (${primaryUrl}). Please check your network or deployment status and try again.`,
       requires_key: false,
       extractedMetadata: {
         fileName: file.name,
@@ -2203,14 +2306,7 @@ export async function computeRoute(origin, destination, travelMode = 'DRIVE') {
     }
   }
 
-  const baseUrl = getBackendUrl().replace(/\/api\/analyze\/?$/, '')
-  const candidateUrls = [
-    '/api/routes',
-    `${baseUrl}/api/routes`,
-    'http://127.0.0.1:5000/api/routes',
-    'http://localhost:5000/api/routes'
-  ]
-  const uniqueUrls = [...new Set(candidateUrls)]
+  const uniqueUrls = getBackendApiCandidates('/api/routes')
 
   const payload = JSON.stringify({
     origin: {
@@ -2226,7 +2322,8 @@ export async function computeRoute(origin, destination, travelMode = 'DRIVE') {
 
   let lastError = null
 
-  for (const targetUrl of uniqueUrls) {
+  for (let idx = 0; idx < uniqueUrls.length; idx++) {
+    const targetUrl = uniqueUrls[idx]
     try {
       const controller = new AbortController()
       const timeoutId = setTimeout(() => controller.abort(), 25000)
@@ -2240,6 +2337,10 @@ export async function computeRoute(origin, destination, travelMode = 'DRIVE') {
         signal: controller.signal
       })
       clearTimeout(timeoutId)
+
+      if (response.status === 404 && idx < uniqueUrls.length - 1) {
+        continue
+      }
 
       const data = await response.json().catch(() => ({}))
       if (!response.ok || !data.success) {
@@ -2286,14 +2387,7 @@ export async function computeRoute(origin, destination, travelMode = 'DRIVE') {
  * (proxies Google Places & Geocoding APIs).
  */
 export async function validateCandidatePlace(candidate, cityFilter = '') {
-  const baseUrl = getBackendUrl().replace(/\/api\/analyze\/?$/, '')
-  const candidateUrls = [
-    '/api/validate-place',
-    `${baseUrl}/api/validate-place`,
-    'http://127.0.0.1:5000/api/validate-place',
-    'http://localhost:5000/api/validate-place'
-  ]
-  const uniqueUrls = [...new Set(candidateUrls)]
+  const uniqueUrls = getBackendApiCandidates('/api/validate-place')
 
   const payload = JSON.stringify({
     name: candidate?.name || candidate?.locationName || '',
@@ -2305,7 +2399,8 @@ export async function validateCandidatePlace(candidate, cityFilter = '') {
     confidence: candidate?.confidence || 70
   })
 
-  for (const targetUrl of uniqueUrls) {
+  for (let idx = 0; idx < uniqueUrls.length; idx++) {
+    const targetUrl = uniqueUrls[idx]
     try {
       const controller = new AbortController()
       const timeoutId = setTimeout(() => controller.abort(), 12000)
@@ -2316,6 +2411,9 @@ export async function validateCandidatePlace(candidate, cityFilter = '') {
         signal: controller.signal
       })
       clearTimeout(timeoutId)
+      if (response.status === 404 && idx < uniqueUrls.length - 1) {
+        continue
+      }
       const data = await response.json().catch(() => ({}))
       if (!response.ok || !data.success) {
         // Fallback to browser Google Places/Geocoder if backend REST keys failed or Nominatim missed it

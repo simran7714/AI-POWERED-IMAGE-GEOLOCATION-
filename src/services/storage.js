@@ -1,21 +1,15 @@
-import { getBackendUrl } from './api'
+import { getBackendApiCandidates } from './api'
 
 const STORAGE_KEY_HISTORY = 'geolocate_history_v1'
 
 function getHistoryEndpointCandidates(suffix = '') {
-  const baseUrl = getBackendUrl().replace(/\/api\/analyze\/?$/, '')
-  const candidates = [
-    `/api/history${suffix}`,
-    `${baseUrl}/api/history${suffix}`,
-    `http://127.0.0.1:5000/api/history${suffix}`,
-    `http://localhost:5000/api/history${suffix}`
-  ]
-  return [...new Set(candidates)]
+  return getBackendApiCandidates(`/api/history${suffix}`)
 }
 
 async function requestHistoryApi(suffix = '', options = {}) {
   const urls = getHistoryEndpointCandidates(suffix)
-  for (const targetUrl of urls) {
+  for (let idx = 0; idx < urls.length; idx++) {
+    const targetUrl = urls[idx]
     try {
       const controller = new AbortController()
       const timeoutId = setTimeout(() => controller.abort(), 6000)
@@ -24,6 +18,9 @@ async function requestHistoryApi(suffix = '', options = {}) {
         signal: controller.signal
       })
       clearTimeout(timeoutId)
+      if (resp.status === 404 && idx < urls.length - 1) {
+        continue
+      }
       const data = await resp.json().catch(() => ({}))
       if (resp.ok && data.success) {
         return { ok: true, data }
