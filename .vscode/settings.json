@@ -11,5 +11,6 @@
     "**/.venv/**": true,
     "**/dist/**": true,
     "**/__pycache__/**": true
-  }
+  },
+  "antigravity.enableInlineDiff": false
 }

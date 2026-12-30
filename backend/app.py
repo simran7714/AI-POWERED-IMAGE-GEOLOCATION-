@@ -63,6 +63,36 @@ def _reset_http_session():
             pass
     _THREAD_LOCAL_HTTP.session = None
 
+def _redact_api_keys(text):
+    """Strip query-string API keys from URLs before logging or returning error text."""
+    return re.sub(r'([?&]key=)[^&\s\'")\]]+', r'\1[REDACTED]', str(text or ''))
+
+def _is_dns_error(exc):
+    """Return True when an exception indicates DNS resolution failure."""
+    if isinstance(exc, socket.gaierror):
+        return True
+    msg = str(exc or '').lower()
+    return any(tok in msg for tok in (
+        'nameresolutionerror',
+        'getaddrinfo failed',
+        'errno 11001',
+        'errno -2',
+        'errno -3',
+        'name or service not known',
+        'temporary failure in name resolution',
+    ))
+
+def _is_host_unreachable_error(exc):
+    """Return True when retrying sibling models on the same host cannot help."""
+    if _is_dns_error(exc):
+        return True
+    msg = str(exc or '').lower()
+    return any(tok in msg for tok in (
+        'network is unreachable',
+        'failed to establish a new connection',
+        'connection refused',
+    ))
+
 def _http_get_text(url, headers=None, timeout=4.0):
     """Fetch URL body via pooled keep-alive requests session with urllib fallback."""
     hdrs = dict(headers or {})
@@ -804,7 +834,7 @@ def reverse_geocode_google(lat, lon, api_key):
                     _GOOGLE_PROVIDER_BLOCKED_UNTIL["geocoding"] = _time.time() + 300
                     _GOOGLE_PROVIDER_LAST_ERROR["geocoding"] = f"REQUEST_DENIED: {err_txt or 'Remove HTTP referrer restriction on server GOOGLE_MAPS_API_KEY in Google Cloud Console.'}"
     except Exception as e:
-        sys.stderr.write(f"Google reverse geocode error: {e}\n")
+        sys.stderr.write(f"Google reverse geocode error: {_redact_api_keys(e)}\n")
     return None
 
 def reverse_geocode_nominatim(lat, lon):
@@ -1277,7 +1307,7 @@ def _forward_geocode_google_list(query_text, max_results=5, location_bounds=None
                         _GOOGLE_PROVIDER_BLOCKED_UNTIL["geocoding"] = _time.time() + 3600
                         _GOOGLE_PROVIDER_LAST_ERROR["geocoding"] = f"REQUEST_DENIED: {err_txt or 'Remove HTTP referrer restriction on server GOOGLE_MAPS_API_KEY in Google Cloud Console.'}"
     except Exception as e:
-        sys.stderr.write(f"Google forward geocode error: {e}\n")
+        sys.stderr.write(f"Google forward geocode error: {_redact_api_keys(e)}\n")
     return []
 
 def forward_geocode_google(query_text):
@@ -2499,7 +2529,11 @@ def call_gemini_vision(image_bytes, mime_type, api_key, city_filter='', deadline
             break
         attempts_done += 1
         req_timeout = min(12.0, max(4.0, remaining_budget))
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        req_headers = {
+            'Content-Type': 'application/json',
+            'X-Goog-Api-Key': api_key
+        }
         try:
             req_data = json.dumps(payload).encode('utf-8')
             http_sess = _get_http_session()
@@ -2507,7 +2541,7 @@ def call_gemini_vision(image_bytes, mime_type, api_key, city_filter='', deadline
                 resp = http_sess.post(
                     url,
                     data=req_data,
-                    headers={'Content-Type': 'application/json'},
+                    headers=req_headers,
                     timeout=req_timeout
                 )
                 resp_status = resp.status_code
@@ -2518,7 +2552,7 @@ def call_gemini_vision(image_bytes, mime_type, api_key, city_filter='', deadline
                 req = urllib.request.Request(
                     url,
                     data=req_data,
-                    headers={'Content-Type': 'application/json'},
+                    headers=req_headers,
                     method='POST'
                 )
                 with urllib.request.urlopen(req, timeout=req_timeout) as resp:
@@ -2752,7 +2786,7 @@ def call_gemini_vision(image_bytes, mime_type, api_key, city_filter='', deadline
                             )
         except urllib.error.HTTPError as he:
             err_body = he.read().decode('utf-8', errors='ignore')
-            sys.stderr.write(f"Gemini API error ({model}): HTTP {he.code}: {err_body[:240]}\n")
+            sys.stderr.write(f"Gemini API error ({model}): HTTP {he.code}: {_redact_api_keys(err_body[:240])}\n")
             if _is_gemini_auth_error(he.code, err_body):
                 return {
                     "success": False,
@@ -2776,10 +2810,33 @@ def call_gemini_vision(image_bytes, mime_type, api_key, city_filter='', deadline
                 _GEMINI_MODEL_COOLDOWN[model] = _time.time() + 90
             attempt_errors.append(f"{model}: HTTP {he.code}")
         except Exception as e:
-            sys.stderr.write(f"Inference error ({model}): {e}\n")
-            if 'timed out' in str(e).lower():
+            _reset_http_session()
+            safe_err = _redact_api_keys(e)
+            sys.stderr.write(f"Inference error ({model}): {safe_err}\n")
+            if _is_host_unreachable_error(e):
+                if _is_dns_error(e):
+                    net_msg = (
+                        "Unable to reach Google Gemini Vision API because DNS resolution failed for "
+                        "generativelanguage.googleapis.com. Check your internet connection, DNS, or "
+                        "VPN/firewall settings and try again."
+                    )
+                else:
+                    net_msg = (
+                        "Unable to connect to Google Gemini Vision API (generativelanguage.googleapis.com). "
+                        "Check your internet connection or firewall/proxy settings and try again."
+                    )
+                return {
+                    "success": False,
+                    "status": "uncertain",
+                    "error": "NETWORK_ERROR",
+                    "city_filter": city_filter,
+                    "message": net_msg
+                }
+            if 'timed out' in safe_err.lower():
                 _GEMINI_MODEL_COOLDOWN[model] = _time.time() + 120
-            attempt_errors.append(f"{model}: {e}")
+                attempt_errors.append(f"{model}: Request timed out")
+            else:
+                attempt_errors.append(f"{model}: {safe_err}")
 
     if saw_rate_limit and attempt_errors and all('HTTP 429' in e for e in attempt_errors):
         return {
@@ -3133,6 +3190,8 @@ def analyze_image():
             status_code = 422
         elif ai_result.get('error') in ['INVALID_API_KEY', 'MISSING_VISION_API_KEY']:
             status_code = 401 if ai_result.get('error') == 'INVALID_API_KEY' else 503
+        elif ai_result.get('error') == 'NETWORK_ERROR':
+            status_code = 503
         elif ai_result.get('error') == 'RATE_LIMIT_EXCEEDED':
             status_code = 429
         else:
