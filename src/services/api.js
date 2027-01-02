@@ -629,23 +629,40 @@ function scoreGoogleCandidateMatch(geo, cand, visibleText = [], cityExplicitlyVi
 
   if (!candNameNorm || candNameNorm === candCityNorm) return null
 
-  const nameCompact = compactText(candName)
-  const distinctive = distinctTokens(candName).filter((t) => t.length >= 2)
-  const phraseHit = nameCompact.length >= 3 && primaryCompact.includes(nameCompact)
+  let nameCompact = compactText(candName)
+  let distinctive = distinctTokens(candName).filter((t) => t.length >= 2)
+  let phraseHit = nameCompact.length >= 3 && primaryCompact.includes(nameCompact)
+  if (!phraseHit) {
+    for (const v of generateNameVariantsJS(candName)) {
+      const vc = compactText(v)
+      if (vc.length >= 3 && primaryCompact.includes(vc)) {
+        nameCompact = vc
+        distinctive = distinctTokens(v).filter((t) => t.length >= 2)
+        phraseHit = true
+        break
+      }
+      const vd = distinctTokens(v).filter((t) => t.length >= 2)
+      if (vd.length > 0 && vd.every((t) => tokensMatchIndianJS(t, primaryTokens))) {
+        distinctive = vd
+        break
+      }
+    }
+  }
   const lmType = String(cand?.landmark_type || '').toLowerCase()
   const isAreaOrStreetSubject =
     ['street_road', 'village_locality', 'house_residential', 'nature_landscape'].includes(lmType) ||
     STREET_OR_AREA_TARGET_JS.test(candName)
 
   const types = new Set((geo.types || []).map((t) => String(t).toLowerCase()))
-  const streetNoiseTypes = ['store', 'supermarket', 'grocery_store', 'clothing_store', 'bakery', 'pharmacy', 'cafe', 'restaurant', 'shopping_mall', 'mall', 'department_store']
-  const hasRouteGeoType = types.has('route') || types.has('street_address') || types.has('sublocality') || types.has('sublocality_level_1') || types.has('neighborhood') || types.has('locality')
-  if (lmType === 'street_road' && streetNoiseTypes.some((t) => types.has(t)) && !hasRouteGeoType) {
-    const candWordSet = new Set(candNameNorm.split(/\s+/))
-    const actExtra = normText(geo.placeName || firstSeg).split(/\s+/).filter((w) => w && !candWordSet.has(w))
-    if (actExtra.some((w) => ['market', 'shop', 'shoping', 'shopping', 'store', 'mart', 'chai', 'cafe', 'hotel', 'restaurant', 'traders', 'enterprises'].includes(w))) {
-      return null
-    }
+  const streetNoiseTypes = [
+    'store', 'supermarket', 'grocery_store', 'clothing_store', 'bakery', 'pharmacy',
+    'cafe', 'restaurant', 'shopping_mall', 'mall', 'department_store',
+    'hotel', 'lodging', 'resort_hotel', 'extended_stay_hotel', 'guest_house',
+    'bank', 'atm', 'hospital', 'office', 'corporate_office'
+  ]
+  const hasPureRouteType = types.has('route') || types.has('street_address') || types.has('highway') || types.has('residential')
+  if (lmType === 'street_road' && streetNoiseTypes.some((t) => types.has(t)) && !hasPureRouteType) {
+    return null
   }
   const hasNonPoi = [...types].some((t) => NON_POI_GEO_TYPES_JS.has(t))
   const hasPoi = [...types].some((t) => POI_GEO_TYPES_JS.has(t))
@@ -1779,7 +1796,7 @@ async function compressImageForUpload(file, maxBytes = 3.5 * 1024 * 1024) {
  */
 export async function analyzeImageLocation(file, onStageUpdate, options = {}) {
   const cityFilter = String(options?.city || '').trim()
-  const overallDeadline = Date.now() + 54000
+  const overallDeadline = Date.now() + 56000
   // Stage 1: Uploading Image
   onStageUpdate?.({ stage: 1, label: 'Uploading Image', detail: `Preparing ${file.name} (${(file.size / 1024).toFixed(1)} KB) for backend transmission...` })
 
@@ -1829,7 +1846,7 @@ export async function analyzeImageLocation(file, onStageUpdate, options = {}) {
     if (extSignal) {
       extSignal.addEventListener('abort', onExtAbort, { once: true })
     }
-    const timeoutId = setTimeout(() => controller.abort(), Math.min(42000, remainingMs))
+    const timeoutId = setTimeout(() => controller.abort(), Math.min(48000, remainingMs))
     try {
       const candidateResp = await fetch(targetUrl, {
         method: 'POST',
@@ -1890,7 +1907,7 @@ export async function analyzeImageLocation(file, onStageUpdate, options = {}) {
             responseData.visible_text || [],
             Boolean(responseData.city_explicitly_visible),
             responseData.city_filter || cityFilter,
-            Math.min(overallDeadline, Date.now() + 10000)
+            Math.min(overallDeadline, Date.now() + 12000)
           )
           const browserVerified = browserCheck?.verifiedMatch || null
           if (browserVerified) {

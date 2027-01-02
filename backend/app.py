@@ -23,20 +23,6 @@ from datetime import datetime, timezone
 from flask import Flask, request, jsonify, make_response
 from flask_cors import CORS
 
-# Prefer IPv4 first on Windows networks where broken IPv6 routes cause 10-15s TLS timeouts
-if sys.platform.startswith('win'):
-    _ORIG_GETADDRINFO = socket.getaddrinfo
-    def _prefer_ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
-        if family in (0, socket.AF_UNSPEC):
-            try:
-                res = _ORIG_GETADDRINFO(host, port, socket.AF_INET, type, proto, flags)
-                if res:
-                    return res
-            except socket.gaierror:
-                pass
-        return _ORIG_GETADDRINFO(host, port, family, type, proto, flags)
-    socket.getaddrinfo = _prefer_ipv4_getaddrinfo
-
 try:
     import requests as _requests
 except ImportError:
@@ -187,7 +173,7 @@ def get_supabase_config():
     ).strip()
     return url, secret_key
 
-def _supabase_request(path, method='GET', body=None, extra_headers=None):
+def _supabase_request(path, method='GET', body=None, extra_headers=None, timeout_sec=12, retry_on_timeout=None):
     """Execute an authenticated REST request against Supabase PostgREST."""
     base_url, secret_key = get_supabase_config()
     if not base_url or not secret_key:
@@ -204,19 +190,25 @@ def _supabase_request(path, method='GET', body=None, extra_headers=None):
         headers.update(extra_headers)
 
     data_bytes = json.dumps(body).encode('utf-8') if body is not None else None
-    req = urllib.request.Request(target_url, data=data_bytes, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            raw = resp.read().decode('utf-8')
-            parsed = json.loads(raw) if raw.strip() else None
-            return parsed, resp.status, None
-    except urllib.error.HTTPError as he:
-        err_raw = he.read().decode('utf-8', errors='ignore')
-        sys.stderr.write(f"Supabase HTTP error ({he.code}): {err_raw[:240]}\n")
-        return None, he.code, err_raw
-    except Exception as e:
-        sys.stderr.write(f"Supabase request exception: {e}\n")
-        return None, 502, str(e)
+    should_retry = (method.upper() == 'GET') if retry_on_timeout is None else bool(retry_on_timeout)
+    max_attempts = 2 if should_retry else 1
+    for attempt in range(max_attempts):
+        req = urllib.request.Request(target_url, data=data_bytes, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=float(timeout_sec or 12)) as resp:
+                raw = resp.read().decode('utf-8')
+                parsed = json.loads(raw) if raw.strip() else None
+                return parsed, resp.status, None
+        except urllib.error.HTTPError as he:
+            err_raw = he.read().decode('utf-8', errors='ignore')
+            sys.stderr.write(f"Supabase HTTP error ({he.code}): {err_raw[:240]}\n")
+            return None, he.code, err_raw
+        except Exception as e:
+            sys.stderr.write(f"Supabase request exception (attempt {attempt + 1}/{max_attempts}): {e}\n")
+            if attempt + 1 < max_attempts:
+                _time.sleep(0.5)
+                continue
+            return None, 502, str(e)
 
 def _history_item_to_supabase_row(item):
     """Convert frontend history payload into analysis_history table row."""
@@ -1222,7 +1214,7 @@ def _validate_with_google_places_list(query_text, max_results=5, location_bounds
                 body_payload["locationRestriction"] = rect_obj
             elif lat_span <= 15.0 and lon_span <= 15.0:
                 body_payload["locationBias"] = rect_obj
-    return _call_google_places_new("https://places.googleapis.com/v1/places:searchText", body_payload, timeout_sec=4)
+    return _call_google_places_new("https://places.googleapis.com/v1/places:searchText", body_payload, timeout_sec=6)
 
 def _search_nearby_google_places(lat, lon, max_results=10, radius_meters=4000):
     """Fetch nearby places inside India using Google Places API (New) searchNearby."""
@@ -1243,7 +1235,7 @@ def _search_nearby_google_places(lat, lon, max_results=10, radius_meters=4000):
             }
         }
     }
-    return _call_google_places_new("https://places.googleapis.com/v1/places:searchNearby", body_payload, timeout_sec=4)
+    return _call_google_places_new("https://places.googleapis.com/v1/places:searchNearby", body_payload, timeout_sec=6)
 
 def validate_with_google_places(query_text):
     """Validate a single candidate place using Google Places API (New) text search."""
@@ -1332,6 +1324,15 @@ _NOMINATIM_LAST_TS = [0.0]
 _NOMINATIM_COOLDOWN_UNTIL = [0.0]
 _NOMINATIM_CACHE = {}
 
+_THREAD_LOCAL_GEO = threading.local()
+
+def _get_geo_call_timeout(default_sec=5.0, reserve_sec=0.5):
+    dl = getattr(_THREAD_LOCAL_GEO, "deadline_ts", None)
+    if dl is None:
+        return float(default_sec)
+    rem = dl - _time.monotonic() - reserve_sec
+    return min(float(default_sec), max(1.8, rem))
+
 def _forward_geocode_nominatim_list(query_text, max_results=5, location_bounds=None, strict_bounded=False):
     """Fallback forward geocoding via OpenStreetMap Nominatim strictly within India (1 req/sec policy compliant)."""
     if not query_text or _time.time() < _NOMINATIM_COOLDOWN_UNTIL[0]:
@@ -1365,7 +1366,7 @@ def _forward_geocode_nominatim_list(query_text, max_results=5, location_bounds=N
             if wait_s > 0:
                 _time.sleep(wait_s)
             _NOMINATIM_LAST_TS[0] = _time.monotonic()
-            resp_status, raw_body = _http_get_text(url, headers=headers, timeout=4.5)
+            resp_status, raw_body = _http_get_text(url, headers=headers, timeout=_get_geo_call_timeout(5.0, 0.8))
         if resp_status == 200:
             results = json.loads(raw_body)
             out = []
@@ -1413,7 +1414,7 @@ def _forward_geocode_nominatim_list(query_text, max_results=5, location_bounds=N
             return out
     except Exception as e:
         if 'timed out' in str(e).lower():
-            _NOMINATIM_COOLDOWN_UNTIL[0] = _time.time() + 10.0
+            _NOMINATIM_COOLDOWN_UNTIL[0] = _time.time() + 1.5
         sys.stderr.write(f"Nominatim forward geocode notice: {e}\n")
     return []
 
@@ -1469,7 +1470,7 @@ def _forward_geocode_arcgis_list(query_text, max_results=5, location_bounds=None
             if all(v is not None for v in (s, w, n, e)):
                 params["searchExtent"] = f"{w},{s},{e},{n}"
         url = f"https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?{urllib.parse.urlencode(params)}"
-        resp_status, raw_body = _http_get_text(url, timeout=6.0)
+        resp_status, raw_body = _http_get_text(url, timeout=_get_geo_call_timeout(5.0, 0.4))
         if resp_status == 200:
             data = json.loads(raw_body)
             out = []
@@ -1498,7 +1499,15 @@ def _forward_geocode_arcgis_list(query_text, max_results=5, location_bounds=None
                 if not is_indian_location(lat, lon, country, fmt_addr):
                     continue
                 mapped_type = _ARCGIS_TYPE_MAP.get(raw_type, raw_type.replace(" ", "_"))
-                types = [t for t in ("point_of_interest", mapped_type) if t]
+                is_arcgis_admin_or_place = (
+                    addr_type in ("StreetName", "StreetInt", "Subregion", "Region", "Admin", "Zone")
+                    or mapped_type in NON_POI_GEO_TYPES
+                    or raw_type in ("populated place", "city", "town", "village", "hamlet", "neighborhood", "district", "subdistrict", "municipality", "county", "state")
+                )
+                if is_arcgis_admin_or_place:
+                    types = [t for t in (mapped_type, addr_type.lower() if addr_type else "") if t]
+                else:
+                    types = [t for t in ("point_of_interest", mapped_type) if t]
                 city_norm_arc = city.lower()
                 subreg_norm_arc = subregion.lower()
                 display_city = subregion if (subregion and subreg_norm_arc != city_norm_arc and len(city) > 14) else (city or subregion)
@@ -1595,13 +1604,34 @@ def _score_candidate_match(geocoded, candidate, visible_text=None, city_explicit
             or bool(_STREET_OR_AREA_TARGET_RE.search(cand_name))
         )
 
-        # Reject commercial shop/chai POIs unrelated to a street/road subject when searching specifically for a street/road
-        street_commercial_noise = {'store', 'supermarket', 'grocery_store', 'clothing_store', 'bakery', 'pharmacy', 'cafe', 'restaurant', 'shopping_mall', 'mall', 'department_store'}
+        # Reject commercial shop/hotel/mall/office POIs located on a street when searching specifically for the street/road itself
+        street_commercial_noise = {
+            'store', 'supermarket', 'grocery_store', 'clothing_store', 'bakery', 'pharmacy',
+            'cafe', 'restaurant', 'shopping_mall', 'mall', 'department_store',
+            'hotel', 'lodging', 'resort_hotel', 'extended_stay_hotel', 'guest_house',
+            'bank', 'atm', 'hospital', 'office', 'corporate_office'
+        }
         has_street_route_type = bool(act_types & {'route', 'street_address', 'sublocality', 'sublocality_level_1', 'neighborhood', 'locality', 'highway', 'residential'})
-        if landmark_type == 'street_road' and (act_types & street_commercial_noise) and not has_street_route_type:
-            act_extra_tokens = set(_normalize_text(act_name or first_seg).split()) - set(name_norm.split())
-            if act_extra_tokens & {'market', 'shop', 'shoping', 'shopping', 'store', 'mart', 'chai', 'cafe', 'hotel', 'restaurant', 'traders', 'enterprises'}:
-                return 0.0, f"Geocoder returned shop/business '{act_name}' rather than street '{cand_name}'."
+        if landmark_type == 'street_road' and (act_types & street_commercial_noise) and not bool(act_types & {'route', 'street_address', 'highway', 'residential'}):
+            return 0.0, f"Geocoder returned business/hotel '{act_name}' rather than street '{cand_name}'."
+
+        cand_variants = _generate_place_name_variants(cand_name) or [cand_name]
+        best_var_match = None
+        for var_name in cand_variants:
+            v_compact = _compact_text(var_name)
+            v_distinct = [t for t in _distinctive_tokens(var_name) if len(t) >= 2]
+            if len(v_compact) >= 3 and v_compact in primary_compact:
+                best_var_match = (var_name, v_compact, v_distinct, True)
+                break
+        if best_var_match:
+            _, name_compact, distinctive, primary_phrase_hit = best_var_match
+        else:
+            # Also allow transliterated/alias variants (e.g. MG Road <-> Mahatma Gandhi Road) in token matching
+            for var_name in cand_variants[1:]:
+                v_distinct = [t for t in _distinctive_tokens(var_name) if len(t) >= 2]
+                if v_distinct and all(_tokens_match_indian(t, primary_tokens) for t in v_distinct):
+                    distinctive = v_distinct
+                    break
 
         # Reject bare roads/administrative centers when looking for a specific shop, temple, or school,
         # while allowing streets, localities, villages, and residential areas when that IS the subject.
@@ -1671,7 +1701,7 @@ def _score_candidate_match(geocoded, candidate, visible_text=None, city_explicit
         elif landmark_type in {'office_civic', 'hospital_hotel'} and bool(act_types & {'hospital', 'doctor', 'bank', 'post_office', 'local_government_office', 'courthouse', 'city_hall', 'office', 'corporate_office', 'lodging', 'hotel', 'restaurant', 'cafe', 'amenity'}):
             score += 6.0
         elif landmark_type in {'street_road', 'village_locality', 'house_residential'} and bool(act_types & {'route', 'street_address', 'premise', 'sublocality', 'sublocality_level_1', 'neighborhood', 'village', 'hamlet', 'residential', 'highway', 'locality'}):
-            score += 6.0
+            score += 8.0 if (landmark_type == 'street_road' and bool(act_types & {'route', 'street_address', 'highway', 'residential'})) else 6.0
         elif landmark_type in {'monument_fort', 'monument_tourist', 'nature_landscape'} and bool(act_types & {'monument', 'tourist_attraction', 'historic', 'tourism', 'museum', 'natural_feature', 'park'}):
             score += 6.0
 
@@ -1972,33 +2002,51 @@ def verify_and_rank_candidates(candidates, visible_text=None, city_explicitly_vi
     query_cache = {}
     search_bounds = area_boundary["bounds"] if area_boundary else None
 
+    def _rem_sec():
+        return (deadline_ts - _time.monotonic()) if deadline_ts is not None else 20.0
+
+    nom_timed_out_here = [False]
+
     def fetch_for_query(q, strict_bounded=False):
         cache_k = (q, strict_bounded)
         if cache_k in query_cache:
             return query_cache[cache_k]
+        if deadline_ts is not None and _rem_sec() <= 1.2:
+            return []
         results = []
         g_places = _validate_with_google_places_list(q, max_results=5, location_bounds=search_bounds if strict_bounded else None)
         if g_places:
             results.extend(g_places)
-        if not results:
+        if not results and _rem_sec() > 1.5:
             g_geo = _forward_geocode_google_list(q, max_results=5, location_bounds=search_bounds if strict_bounded else None)
             if g_geo:
                 results.extend(g_geo)
-        if not results:
-            nom_res = _forward_geocode_nominatim_list(
-                q,
-                max_results=5,
-                location_bounds=search_bounds if strict_bounded else None,
-                strict_bounded=strict_bounded
-            )
+        if not results and not nom_timed_out_here[0] and _rem_sec() > 2.2:
+            before_cd = _NOMINATIM_COOLDOWN_UNTIL[0]
+            _THREAD_LOCAL_GEO.deadline_ts = deadline_ts
+            try:
+                nom_res = _forward_geocode_nominatim_list(
+                    q,
+                    max_results=5,
+                    location_bounds=search_bounds if strict_bounded else None,
+                    strict_bounded=strict_bounded
+                )
+            finally:
+                _THREAD_LOCAL_GEO.deadline_ts = None
+            if not nom_res and _NOMINATIM_COOLDOWN_UNTIL[0] > before_cd:
+                nom_timed_out_here[0] = True
             if nom_res:
                 results.extend(nom_res)
-        if not results:
-            arc_res = _forward_geocode_arcgis_list(
-                q,
-                max_results=5,
-                location_bounds=search_bounds if strict_bounded else None
-            )
+        if not results and _rem_sec() > 1.8:
+            _THREAD_LOCAL_GEO.deadline_ts = deadline_ts
+            try:
+                arc_res = _forward_geocode_arcgis_list(
+                    q,
+                    max_results=5,
+                    location_bounds=search_bounds if strict_bounded else None
+                )
+            finally:
+                _THREAD_LOCAL_GEO.deadline_ts = None
             if arc_res:
                 results.extend(arc_res)
         query_cache[cache_k] = results
@@ -2286,16 +2334,20 @@ def _prepare_ai_image_bytes(pil_image, raw_bytes, mime_type):
         return raw_bytes, mime_type
     try:
         max_dim = max(pil_image.width, pil_image.height)
-        if len(raw_bytes) <= 450 * 1024 and max_dim <= 1400:
+        if len(raw_bytes) <= 120 * 1024 and max_dim <= 1024:
             return raw_bytes, mime_type
         img_copy = pil_image.copy()
-        if max_dim > 1400:
-            img_copy.thumbnail((1400, 1400), Image.Resampling.LANCZOS)
+        if max_dim > 1024:
+            img_copy.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
         if img_copy.mode not in ('RGB', 'L'):
             img_copy = img_copy.convert('RGB')
-        out_buf = io.BytesIO()
-        img_copy.save(out_buf, format='JPEG', quality=85, optimize=True)
-        compressed = out_buf.getvalue()
+        compressed = b''
+        for q_val in (82, 74):
+            out_buf = io.BytesIO()
+            img_copy.save(out_buf, format='JPEG', quality=q_val, optimize=True)
+            compressed = out_buf.getvalue()
+            if len(compressed) <= 130 * 1024:
+                break
         if compressed and len(compressed) < len(raw_bytes):
             return compressed, 'image/jpeg'
     except Exception as e:
@@ -2305,15 +2357,19 @@ def _prepare_ai_image_bytes(pil_image, raw_bytes, mime_type):
 _GEMINI_MODEL_COOLDOWN = {}
 _GEMINI_MODELS_CACHE = {"ts": 0.0, "key_tail": "", "models": []}
 _GEMINI_PREFERRED_ORDER = [
-    "gemini-3-flash-preview",
-    "gemini-flash-lite-latest",
+    "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
-    "gemini-3.1-flash-lite-preview"
+    "gemini-3.1-flash-lite-preview",
+    "gemini-flash-lite-latest",
+    "gemini-3.5-flash",
+    "gemini-3-flash-preview",
+    "gemini-flash-latest"
 ]
 _GEMINI_EXCLUDED_SUBSTRINGS = (
     "tts", "transcribe", "embedding", "imagen", "veo", "aqa",
     "robotics", "computer-use", "deep-research", "nano-banana",
-    "omni", "-image", "gemini-2.5-"
+    "omni", "-image", "gemini-2.5-", "lyria", "gemini-4-",
+    "gemini-helium", "gemma", "antigravity"
 )
 
 def _is_gemini_auth_error(http_code, err_body):
@@ -2328,8 +2384,9 @@ def _is_gemini_auth_error(http_code, err_body):
 
 def _discover_available_gemini_models(api_key):
     """
-    Return the fastest curated multimodal Gemini models immediately without
-    blocking every cold start on a slow /v1beta/models listing call.
+    Dynamically query active generateContent Gemini models available to this API key,
+    cached for 10 minutes and ordered with fast Flash-Lite vision models first.
+    Falls back cleanly to curated Flash-Lite models if model listing times out.
     """
     now_ts = _time.time()
     key_tail = api_key[-8:] if api_key else ""
@@ -2345,8 +2402,47 @@ def _discover_available_gemini_models(api_key):
     if custom_model:
         preferred = [custom_model] + [m for m in preferred if m != custom_model]
 
-    _GEMINI_MODELS_CACHE.update({"ts": now_ts, "key_tail": key_tail, "models": preferred})
-    return preferred, None
+    discovered = []
+    try:
+        list_req = urllib.request.Request(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            headers={'X-Goog-Api-Key': api_key},
+            method='GET'
+        )
+        with urllib.request.urlopen(list_req, timeout=2.2) as resp:
+            list_data = json.loads(resp.read().decode('utf-8'))
+        for m in (list_data.get("models") or []):
+            methods = m.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            m_name = str(m.get("name") or "").replace("models/", "").strip()
+            low_name = m_name.lower()
+            if not m_name or any(sub in low_name for sub in _GEMINI_EXCLUDED_SUBSTRINGS):
+                continue
+            if "flash" not in low_name and "pro" not in low_name:
+                continue
+            discovered.append(m_name)
+    except urllib.error.HTTPError as he:
+        err_body = he.read().decode('utf-8', errors='ignore')
+        if _is_gemini_auth_error(he.code, err_body):
+            return [], "The configured GEMINI_API_KEY in backend/.env is invalid or unauthorized."
+        sys.stderr.write(f"Gemini model listing notice: HTTP {he.code}\n")
+    except Exception as e:
+        sys.stderr.write(f"Gemini model listing fallback: {_redact_api_keys(e)}\n")
+
+    if discovered:
+        rank_map = {m: idx for idx, m in enumerate(preferred)}
+        ordered = [m for m in preferred if m in discovered]
+        if len(ordered) < 3:
+            for m in discovered:
+                if m not in rank_map and "flash" in m.lower() and not any(x in m.lower() for x in ("lite-preview", "pro")):
+                    ordered.append(m)
+        final_models = ordered or preferred
+    else:
+        final_models = preferred
+
+    _GEMINI_MODELS_CACHE.update({"ts": now_ts, "key_tail": key_tail, "models": final_models})
+    return list(final_models), None
 
 def _build_no_match_payload(error_code="NO_CITY_MATCH", city_filter="", candidates=None, visible_text=None, city_explicit=False, model_used="", source_type="AI_ESTIMATE", ai_visual_clues=None, ai_reasoning="", alternative_matches=None):
     """
@@ -2421,8 +2517,21 @@ def call_gemini_vision(image_bytes, mime_type, api_key, city_filter='', deadline
         }
 
     now_ts = _time.time()
-    active_models = [m for m in available_models if now_ts >= _GEMINI_MODEL_COOLDOWN.get(m, 0.0)]
-    models = active_models if active_models else available_models
+    ready_models = []
+    soft_cooled = []
+    for m in available_models:
+        cd = _GEMINI_MODEL_COOLDOWN.get(m)
+        if isinstance(cd, dict):
+            until_ts = float(cd.get("until") or 0.0)
+            is_hard = bool(cd.get("hard"))
+        else:
+            until_ts = float(cd or 0.0)
+            is_hard = False
+        if now_ts >= until_ts:
+            ready_models.append(m)
+        elif not is_hard:
+            soft_cooled.append(m)
+    models = (ready_models + soft_cooled) or list(available_models)
 
     b64_image = base64.b64encode(image_bytes).decode('utf-8')
 
@@ -2529,47 +2638,35 @@ def call_gemini_vision(image_bytes, mime_type, api_key, city_filter='', deadline
     attempt_errors = []
     saw_rate_limit = False
     gemini_start_ts = _time.monotonic()
-    max_gemini_budget_sec = 22.0
-    max_gemini_attempts = 3
+    max_gemini_budget_sec = 30.0
+    max_gemini_attempts = 5
     attempts_done = 0
     for model in models:
         elapsed_gemini = _time.monotonic() - gemini_start_ts
         remaining_budget = max_gemini_budget_sec - elapsed_gemini
         if deadline_ts is not None:
-            remaining_budget = min(remaining_budget, (deadline_ts - 10.0) - _time.monotonic())
+            remaining_budget = min(remaining_budget, (deadline_ts - 9.0) - _time.monotonic())
         if attempts_done >= max_gemini_attempts or remaining_budget <= 2.5:
             break
         attempts_done += 1
-        req_timeout = min(12.0, max(4.0, remaining_budget))
+        req_timeout = min(9.5, max(4.5, remaining_budget))
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         req_headers = {
             'Content-Type': 'application/json',
-            'X-Goog-Api-Key': api_key
+            'X-Goog-Api-Key': api_key,
+            'Connection': 'close'
         }
         try:
             req_data = json.dumps(payload).encode('utf-8')
-            http_sess = _get_http_session()
-            if http_sess is not None:
-                resp = http_sess.post(
-                    url,
-                    data=req_data,
-                    headers=req_headers,
-                    timeout=req_timeout
-                )
-                resp_status = resp.status_code
-                raw_body = resp.text
-                if resp_status >= 400:
-                    raise urllib.error.HTTPError(url, resp_status, raw_body, resp.headers, io.BytesIO(raw_body.encode('utf-8')))
-            else:
-                req = urllib.request.Request(
-                    url,
-                    data=req_data,
-                    headers=req_headers,
-                    method='POST'
-                )
-                with urllib.request.urlopen(req, timeout=req_timeout) as resp:
-                    resp_status = resp.status
-                    raw_body = resp.read().decode('utf-8')
+            req = urllib.request.Request(
+                url,
+                data=req_data,
+                headers=req_headers,
+                method='POST'
+            )
+            with urllib.request.urlopen(req, timeout=req_timeout) as resp:
+                resp_status = resp.status
+                raw_body = resp.read().decode('utf-8')
 
             if resp_status == 200:
                 if True:
@@ -2781,10 +2878,6 @@ def call_gemini_vision(image_bytes, mime_type, api_key, city_filter='', deadline
 
                             # No candidate passed both boundary validation and visual-evidence verification
                             no_match_clues = [str(c).strip() for c in (evidence or []) if str(c).strip()]
-                            no_match_alts = [
-                                alt for alt in alternatives
-                                if isinstance(alt, dict) and not is_explicit_foreign_country(alt.get('country') or '')
-                            ]
                             return _build_no_match_payload(
                                 error_code="NO_CITY_MATCH" if city_filter else "INSUFFICIENT_VERIFICATION",
                                 city_filter=city_filter,
@@ -2794,7 +2887,7 @@ def call_gemini_vision(image_bytes, mime_type, api_key, city_filter='', deadline
                                 model_used=model,
                                 ai_visual_clues=no_match_clues,
                                 ai_reasoning=reasoning,
-                                alternative_matches=[] if city_filter else no_match_alts
+                                alternative_matches=[]
                             )
         except urllib.error.HTTPError as he:
             err_body = he.read().decode('utf-8', errors='ignore')
@@ -2809,17 +2902,17 @@ def call_gemini_vision(image_bytes, mime_type, api_key, city_filter='', deadline
                     "requires_key": True
                 }
             if he.code == 404:
-                _GEMINI_MODEL_COOLDOWN[model] = _time.time() + 600
+                _GEMINI_MODEL_COOLDOWN[model] = {"until": _time.time() + 600, "hard": True}
                 attempt_errors.append(f"{model}: HTTP 404")
                 continue
             if he.code == 429:
                 is_daily_limit = ('perday' in err_body.lower() or 'free_tier_requests' in err_body.lower())
-                _GEMINI_MODEL_COOLDOWN[model] = _time.time() + (3600 if is_daily_limit else 45)
+                _GEMINI_MODEL_COOLDOWN[model] = {"until": _time.time() + (3600 if is_daily_limit else 25), "hard": is_daily_limit}
                 saw_rate_limit = True
                 attempt_errors.append(f"{model}: HTTP 429 ({'daily quota' if is_daily_limit else 'rate limit'})")
                 continue
             if he.code in (500, 502, 503, 504):
-                _GEMINI_MODEL_COOLDOWN[model] = _time.time() + 90
+                _GEMINI_MODEL_COOLDOWN[model] = {"until": _time.time() + 20, "hard": False}
             attempt_errors.append(f"{model}: HTTP {he.code}")
         except Exception as e:
             _reset_http_session()
@@ -2845,7 +2938,7 @@ def call_gemini_vision(image_bytes, mime_type, api_key, city_filter='', deadline
                     "message": net_msg
                 }
             if 'timed out' in safe_err.lower():
-                _GEMINI_MODEL_COOLDOWN[model] = _time.time() + 120
+                _GEMINI_MODEL_COOLDOWN[model] = {"until": _time.time() + 25, "hard": False}
                 attempt_errors.append(f"{model}: Request timed out")
             else:
                 attempt_errors.append(f"{model}: {safe_err}")
@@ -3178,7 +3271,7 @@ def analyze_image():
             "exif_message": exif_message
         }), 503
 
-    analysis_deadline = _time.monotonic() + 38.0
+    analysis_deadline = _time.monotonic() + 41.0
     ai_bytes, ai_mime = _prepare_ai_image_bytes(pil_image, file_bytes, mime_type)
     ai_result = call_gemini_vision(ai_bytes, ai_mime, api_key, city_filter=city_filter, deadline_ts=analysis_deadline)
     ai_result["exif_status"] = exif_status
@@ -3363,7 +3456,19 @@ def compute_route_endpoint():
 @app.route('/api/history', methods=['GET'])
 def get_history_endpoint():
     """Fetch recent geolocation analyses from Supabase analysis_history table."""
-    data, status, err = _supabase_request('analysis_history?select=*&order=created_at.desc&limit=25', method='GET')
+    data, status, err = _supabase_request(
+        'analysis_history?select=*&order=created_at.desc&limit=10',
+        method='GET',
+        timeout_sec=9,
+        retry_on_timeout=False
+    )
+    if err is not None and 'timed out' in str(err).lower():
+        data, status, err = _supabase_request(
+            'analysis_history?select=id,created_at,image_name,image_size,location_name,landmark,city,state,country,region,formatted_address,latitude,longitude,altitude,within_india,verified,source_type,confidence_score,detection_method,visual_clues,alternative_matches&order=created_at.desc&limit=15',
+            method='GET',
+            timeout_sec=10,
+            retry_on_timeout=True
+        )
     if err is not None:
         return jsonify({
             "success": False,
@@ -3604,6 +3709,11 @@ def run():
     print(f" Compute Route: http://localhost:{PORT}/api/routes")
     print(f" History Sync: http://localhost:{PORT}/api/history")
     print(f"=======================================================\n")
+    def _warm_models_once():
+        k = get_vision_api_key()
+        if _is_configured_key(k, min_len=20):
+            _discover_available_gemini_models(k)
+    threading.Thread(target=_warm_models_once, daemon=True).start()
     app.run(host='0.0.0.0', port=PORT, debug=False)
 
 if __name__ == '__main__':
