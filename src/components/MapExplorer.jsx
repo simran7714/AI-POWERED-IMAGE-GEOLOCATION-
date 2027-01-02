@@ -200,6 +200,7 @@ export default function MapExplorer({ locationData, darkMode }) {
   const leafletCircleRef = useRef(null)
 
   const [engineMode, setEngineMode] = useState('loading') // 'loading' | 'google' | 'leaflet'
+  const [googleMapsError, setGoogleMapsError] = useState('')
   const [mapStyle, setMapStyle] = useState('roadmap') // 'roadmap' | 'satellite'
   const [copied, setCopied] = useState(false)
   const [inspectedCoords, setInspectedCoords] = useState(null)
@@ -274,35 +275,53 @@ export default function MapExplorer({ locationData, darkMode }) {
       googleInfoWindowRef.current = null
     }
 
-    const fallbackToLeaflet = () => {
+    const fallbackToLeaflet = (reason = '') => {
       if (isCancelled) return
       cleanupGoogle()
+      if (reason) setGoogleMapsError(reason)
       setEngineMode('leaflet')
     }
 
+    const originHint = typeof window !== 'undefined' ? window.location.origin : 'this domain'
+    const authFailureMsg = `Google Maps JavaScript API rejected VITE_GOOGLE_MAPS_API_KEY on ${originHint}. Verify that Maps JavaScript API is enabled, billing/quota is active, and HTTP referrer restrictions allow ${originHint}/* in Google Cloud Console.`
+
+    const onExternalAuthFailure = () => {
+      fallbackToLeaflet(authFailureMsg)
+    }
+    window.addEventListener('geolocate-gmaps-auth-failure', onExternalAuthFailure)
+
     const initMapEngine = async () => {
       let googleMapsKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim()
+      let configError = ''
       if (!googleMapsKey) {
         const pubCfg = await getPublicClientConfig()
         googleMapsKey = String(pubCfg?.google_maps_js_api_key || '').trim()
+        configError = String(pubCfg?.configError || '').trim()
       }
 
       if (isCancelled) return
-      if (!googleMapsKey || window.__geolocateGoogleMapsAuthError) {
-        fallbackToLeaflet()
+      if (!googleMapsKey) {
+        const missingMsg = configError
+          ? `VITE_GOOGLE_MAPS_API_KEY is not set in the frontend build, and fallback /api/config failed (${configError}). Add VITE_GOOGLE_MAPS_API_KEY in Vercel Environment Variables and redeploy.`
+          : 'VITE_GOOGLE_MAPS_API_KEY is not configured. Add it in Vercel Project Settings → Environment Variables and redeploy to enable Google Maps.'
+        fallbackToLeaflet(missingMsg)
+        return
+      }
+      if (window.__geolocateGoogleMapsAuthError) {
+        fallbackToLeaflet(authFailureMsg)
         return
       }
 
       window.gm_authFailure = () => {
         window.__geolocateGoogleMapsAuthError = true
         window.dispatchEvent(new CustomEvent('geolocate-gmaps-auth-failure'))
-        fallbackToLeaflet()
+        fallbackToLeaflet(authFailureMsg)
       }
 
       try {
         const gmaps = await loadGoogleMapsSdk(googleMapsKey)
         if (isCancelled || !googleContainerRef.current || googleMapRef.current || window.__geolocateGoogleMapsAuthError) {
-          if (window.__geolocateGoogleMapsAuthError) fallbackToLeaflet()
+          if (window.__geolocateGoogleMapsAuthError) fallbackToLeaflet(authFailureMsg)
           return
         }
 
@@ -359,9 +378,19 @@ export default function MapExplorer({ locationData, darkMode }) {
         })
 
         googleMapRef.current = map
+        setGoogleMapsError('')
         setEngineMode('google')
-      } catch {
-        fallbackToLeaflet()
+        requestAnimationFrame(() => {
+          if (isCancelled || !googleMapRef.current) return
+          gmaps.event.trigger(googleMapRef.current, 'resize')
+          if (hasResult) {
+            googleMapRef.current.setCenter({ lat: parsedTargetLat, lng: parsedTargetLng })
+          } else {
+            googleMapRef.current.fitBounds(INDIA_BOUNDS)
+          }
+        })
+      } catch (err) {
+        fallbackToLeaflet(err?.message || 'Failed to initialize Google Maps JavaScript API.')
       }
     }
 
@@ -369,6 +398,7 @@ export default function MapExplorer({ locationData, darkMode }) {
 
     return () => {
       isCancelled = true
+      window.removeEventListener('geolocate-gmaps-auth-failure', onExternalAuthFailure)
       cleanupGoogle()
     }
   }, [])
@@ -416,7 +446,8 @@ export default function MapExplorer({ locationData, darkMode }) {
     })
 
     leafletMapRef.current = map
-    setTimeout(() => map.invalidateSize(), 60)
+    requestAnimationFrame(() => map.invalidateSize())
+    setTimeout(() => map.invalidateSize(), 120)
 
     return () => {
       if (leafletMarkerRef.current) leafletMarkerRef.current.remove()
@@ -674,16 +705,30 @@ export default function MapExplorer({ locationData, darkMode }) {
           </div>
         </div>
 
+        {/* Google Maps Diagnostic Notice (only shown when falling back to Leaflet due to an error/missing key) */}
+        {engineMode === 'leaflet' && googleMapsError && (
+          <div
+            role="status"
+            className="mb-6 px-4 py-3 rounded-2xl bg-amber-500/10 border border-amber-500/35 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5"
+          >
+            <Globe2 className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+            <div className="space-y-0.5">
+              <p className="font-semibold">Google Maps unavailable — showing Leaflet fallback map</p>
+              <p className="text-amber-800/85 dark:text-amber-200/85 leading-snug">{googleMapsError}</p>
+            </div>
+          </div>
+        )}
+
         {/* Map & Details Container */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
 
           {/* MAP CANVAS (LEFT 8 COLUMNS) */}
           <div className="lg:col-span-8 relative min-h-[480px] lg:min-h-[580px] rounded-3xl overflow-hidden border border-softgrey dark:border-dark-border shadow-warm-lg bg-cream dark:bg-dark-charcoal">
 
-            {/* Google Maps DOM Element */}
+            {/* Google Maps DOM Element (kept rendered with real dimensions during 'loading' so Map initializes properly) */}
             <div
               ref={googleContainerRef}
-              className={engineMode === 'google' ? 'w-full h-full min-h-[480px] lg:min-h-[580px]' : 'hidden'}
+              className={engineMode === 'leaflet' ? 'hidden' : 'w-full h-full min-h-[480px] lg:min-h-[580px]'}
               style={{ zIndex: 1 }}
             />
 

@@ -33,26 +33,45 @@ export async function getPublicClientConfig() {
   if (_publicConfigPromise) return _publicConfigPromise
   _publicConfigPromise = (async () => {
     const candidates = getBackendApiCandidates('/api/config')
+    let lastErr = ''
+    let gotOkResponse = false
     for (const endpoint of candidates) {
+      let timer = null
       try {
         const controller = new AbortController()
-        const timer = setTimeout(() => controller.abort(), 3000)
+        timer = setTimeout(() => controller.abort(), 10000)
         const resp = await fetch(endpoint, { method: 'GET', signal: controller.signal })
         clearTimeout(timer)
+        timer = null
         if (resp.ok) {
+          gotOkResponse = true
           const data = await resp.json().catch(() => ({}))
-          _cachedPublicConfig = {
+          const cfg = {
             google_maps_js_api_key: String(data?.google_maps_js_api_key || '').trim(),
-            google_places_js_api_key: String(data?.google_places_js_api_key || '').trim()
+            google_places_js_api_key: String(data?.google_places_js_api_key || '').trim(),
+            configError: ''
           }
-          return _cachedPublicConfig
+          // Cache only when a key is present or backend definitively responded OK
+          _cachedPublicConfig = cfg
+          return cfg
         }
-      } catch {
-        // Try next candidate
+        lastErr = `/api/config returned HTTP ${resp.status}`
+      } catch (err) {
+        if (timer) clearTimeout(timer)
+        lastErr = err?.name === 'AbortError'
+          ? 'Timed out fetching /api/config (backend cold start or unreachable).'
+          : `Failed to reach /api/config: ${err?.message || 'network error'}`
       }
     }
-    _cachedPublicConfig = { google_maps_js_api_key: '', google_places_js_api_key: '' }
-    return _cachedPublicConfig
+    // Do not permanently cache failed fetches so a later retry can recover
+    if (!gotOkResponse) {
+      _publicConfigPromise = null
+    }
+    return {
+      google_maps_js_api_key: '',
+      google_places_js_api_key: '',
+      configError: lastErr || 'Could not load public map configuration from /api/config.'
+    }
   })()
   return _publicConfigPromise
 }
